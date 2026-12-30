@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
   EclipseModCheck.ps1 - Однопроходный анализатор модов и JAR для клана ECLIPSE (AstrumMC)
-  Версия: v3 (30.12.2026) | Платформа: Windows 10/11 (PowerShell 5.1+ 64-bit)
+  Версия: v4 (30.12.2026) | Платформа: Windows 10/11 (PowerShell 5.1+ 64-bit)
   Сохранять строго в UTF-8 с BOM (239 187 191).
 #>
 
@@ -19,22 +19,21 @@ try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::
 function Show-Intro {
     try { Clear-Host } catch { }
     Write-Host "========================================================================" -ForegroundColor White
-    Write-Host "  ECLIPSE Mod Check v3  |  AstrumMC (1.21.11 - 26.4+)  |  30.12.2026" -ForegroundColor White
+    Write-Host "  ECLIPSE Mod Check v4  |  AstrumMC (1.21.11 - 26.4+)  |  30.12.2026" -ForegroundColor White
     Write-Host "========================================================================" -ForegroundColor White
     Write-Host ""
     Write-Host "  ЧТО ДЕЛАЕТ СКРИПТ ПООЧЕРЕДНО:" -ForegroundColor Cyan
     Write-Host "  1. Только чтение: не запускает и не удаляет файлы, не трогает защиту." -ForegroundColor Gray
     Write-Host "     Не читает пароли, токены, историю браузера и личные переписки." -ForegroundColor Gray
     Write-Host "  2. Ищет JAR и скрытые ZIP (включая скрытые/системные папки Windows)." -ForegroundColor Gray
+    Write-Host "     Пропускает заглушки корзины `$I* и временные файлы .filepart." -ForegroundColor Gray
     Write-Host "  3. Считает SHA-1/SHA-256/SHA-512 и сверяет хэши с Modrinth API." -ForegroundColor Gray
-    Write-Host "     (В интернет уходят только хэши модов, сами файлы не уходят.)" -ForegroundColor Gray
-    Write-Host "  4. Применяет правила AstrumMC 3.2/3.3 и исключения (Bobby, LabyMod 4," -ForegroundColor Gray
-    Write-Host "     LunarClient, AutoClicker, разрешённые визуалы; код проверяется)." -ForegroundColor Gray
-    Write-Host "     Эмуляторы телефона помечаются как АВТООТКАЗ ECLIPSE." -ForegroundColor Gray
-    Write-Host "  5. В памяти сканирует JAR движком Aho-Corasick: сигнатуры читов," -ForegroundColor Gray
-    Write-Host "     вложенные JAR, обфускацию, API 1.21.11 и 26.1-26.4+." -ForegroundColor Gray
-    Write-Host "  6. По желанию (Y/N) читает флаги JVM и хэндлы javaw.exe (без токенов)." -ForegroundColor Gray
-    Write-Host "  7. Пишет полный отчёт в C:\SS\EclipseCheck_*.txt (UTF-8 с BOM)." -ForegroundColor Gray
+    Write-Host "  4. Применяет правила AstrumMC 3.2/3.3 и исключения." -ForegroundColor Gray
+    Write-Host "  5. Быстрый проход z.Entries пропускает чистые плагины и gradle-wrapper." -ForegroundColor Gray
+    Write-Host "     Остальные JAR сканируются движком Aho-Corasick в памяти." -ForegroundColor Gray
+    Write-Host "  6. Выставляет оценку подозрительности (1-10) и пишет 2 отчёта в C:\SS\:" -ForegroundColor Gray
+    Write-Host "     - краткий отсортированный (6-10/10, моды, плагины, копии, ошибки)" -ForegroundColor Gray
+    Write-Host "     - детальный (точные сигнатуры, классы, modId, SHA-256, источник)" -ForegroundColor Gray
     Write-Host ""
     Write-Host "  Потоки BelowNormal: игра и Discord не зависают. Клик не стопит вывод." -ForegroundColor DarkGray
     Write-Host "========================================================================" -ForegroundColor White
@@ -61,8 +60,8 @@ namespace EclipseCheck
     public static class ConsoleHelper
     {
         [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr GetStdHandle(int n);
-        [DllImport("kernel32.dll")] private static extern bool GetConsoleMode(IntPtr h, out uint m);
-        [DllImport("kernel32.dll")] private static extern bool SetConsoleMode(IntPtr h, uint m);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetConsoleMode(IntPtr h, out uint m);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetConsoleMode(IntPtr h, uint m);
         public static uint GetMode() { uint m; return GetConsoleMode(GetStdHandle(-10), out m) ? m : 0; }
         public static void SetMode(uint m) { if (m != 0) SetConsoleMode(GetStdHandle(-10), m); }
         public static void DisableQuickEdit() { uint m = GetMode(); if (m == 0) return; m &= ~0x0040u; m &= ~0x0020u; m |= 0x0080u; SetMode(m); }
@@ -269,9 +268,9 @@ namespace EclipseCheck
     public static class FileCollector
     {
         private const int ReparseFlag = 0x0400;
-        private const int CloudMask = 0x00441000; // Offline | RecallOnOpen | RecallOnDataAccess; Hidden и System читаются всегда.
+        private const int CloudMask = 0x00441000;
         private static readonly Regex SidecarJarRx = new Regex(
-            @"\.jar(?:\.[^.\\/]+)*\.(?:json|trashinfo|log|meta|metadata|input|sha1|sha256|sha512|md5|asc|sig|index|lock|lck|toml|xml|cfg|properties|ini|ya?ml)$",
+            @"\.jar(?:\.[^.\\/]+)*\.(?:json|trashinfo|log|meta|metadata|input|sha1|sha256|sha512|md5|asc|sig|index|lock|lck|toml|xml|cfg|properties|ini|ya?ml|filepart)$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
         private static readonly Regex JarCandRx = new Regex(@"\.jar(?:\.[^.\\/]+)*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
         private static readonly HashSet<string> DevCacheDirs = new HashSet<string>(new string[] {
@@ -283,11 +282,17 @@ namespace EclipseCheck
             "libraries","runtime","jre","jdk","assets","natives",".git","node_modules"
         }, StringComparer.OrdinalIgnoreCase);
 
-        public static bool IsJarCandidate(string name) { return !string.IsNullOrEmpty(name) && !SidecarJarRx.IsMatch(name) && JarCandRx.IsMatch(name); }
+        public static bool IsJarCandidate(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            if (name.EndsWith(".filepart", StringComparison.OrdinalIgnoreCase)) return false;
+            return !SidecarJarRx.IsMatch(name) && JarCandRx.IsMatch(name);
+        }
         private static bool IsZipExt(string name) { string l = name.ToLowerInvariant(); return l.EndsWith(".zip") || l.EndsWith(".mcpack"); }
         private static bool IsProbeExt(string name)
         {
             string l = name.ToLowerInvariant();
+            if (l.EndsWith(".filepart")) return false;
             return l.EndsWith(".zip") || l.EndsWith(".mcpack") || l.EndsWith(".dat") || l.EndsWith(".bin")
                 || l.EndsWith(".disabled") || l.EndsWith(".bak") || l.EndsWith(".old") || l.EndsWith(".tmp") || name.IndexOf('.') < 0;
         }
@@ -384,6 +389,7 @@ namespace EclipseCheck
                         string curLow = cur.ToLowerInvariant();
                         bool curStrictMods = strictRoot || curLow.Contains("\\mods\\") || curLow.EndsWith("\\mods");
                         bool curHot = curStrictMods || IsHotFolder(cur);
+                        bool inRecycle = curLow.Contains("\\$recycle.bin\\") || curLow.EndsWith("\\$recycle.bin");
                         try
                         {
                             DirectoryInfo di = new DirectoryInfo(cur);
@@ -404,6 +410,10 @@ namespace EclipseCheck
                                         stack.Push(fsi.FullName);
                                         continue;
                                     }
+                                    // Пропуск метаданных Корзины Windows ($I*) и недокачанных .filepart
+                                    if (inRecycle && name.StartsWith("$I", StringComparison.OrdinalIgnoreCase)) continue;
+                                    if (name.EndsWith(".filepart", StringComparison.OrdinalIgnoreCase)) continue;
+
                                     bool isJar = IsJarCandidate(name);
                                     bool isZip = IsZipExt(name);
                                     bool isProbe = !isJar && !isZip && curHot && IsProbeExt(name);
@@ -571,6 +581,34 @@ namespace EclipseCheck
                     using (ZipArchive z = new ZipArchive(fs, ZipArchiveMode.Read, true))
                     {
                         r.IsZip = true; rootEntries = z.Entries.Count;
+
+                        // Быстрый проход по z.Entries (без распаковки классов) для чистых плагинов и gradle-wrapper
+                        bool inMods = pLow.Contains("\\mods\\") || pLow.EndsWith("\\mods");
+                        bool isHot = inMods || FileCollector.IsHotFolder(path);
+                        bool prePlugin = false, preMod = false, preBad = false, preGradleWrap = false, preAllGradle = true, preHasClass = false;
+                        string fName = Path.GetFileName(pLow);
+                        foreach (ZipArchiveEntry e in z.Entries)
+                        {
+                            string fn = e.FullName;
+                            if (fn.EndsWith("/") || fn.EndsWith("\\")) continue;
+                            string fl = fn.Replace('\\', '/').ToLowerInvariant();
+                            if (fl == "plugin.yml" || fl == "paper-plugin.yml" || fl == "bungee.yml" || fl == "velocity-plugin.json") prePlugin = true;
+                            else if (fl == "fabric.mod.json" || fl == "quilt.mod.json" || fl == "meta-inf/mods.toml" || fl == "meta-inf/neoforge.mods.toml" || fl == "mcmod.info") preMod = true;
+                            else if (fl.Contains("mixins") && fl.EndsWith(".json")) preBad = true;
+                            else if (fl.EndsWith("refmap.json") || IsExeExt(fl) || FileCollector.IsJarCandidate(fl) || fl.EndsWith(".zip")) preBad = true;
+                            else if (fl.EndsWith(".class"))
+                            {
+                                preHasClass = true;
+                                if (fl.StartsWith("org/gradle/wrapper/")) preGradleWrap = true;
+                                if (!fl.StartsWith("org/gradle/")) preAllGradle = false;
+                            }
+                        }
+                        if (!isHot && !preMod && !preBad)
+                        {
+                            if (prePlugin) { r.HasPluginManifest = true; return r; }
+                            if (fName.StartsWith("gradle-wrapper") && preGradleWrap && preAllGradle && preHasClass) { r.IsLibPath = true; return r; }
+                        }
+
                         HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
                         foreach (ZipArchiveEntry e in z.Entries) if (!seen.Add(e.FullName)) dupes.Add(e.FullName);
                         ScanArchive(z, "", 0, r, ac, hits, declaredNested, nestedClassCount, topNestedArchives, exeFound, ref storedNestedEntries, ref budgetUsed, ref behaviors, ref sunSquat);
@@ -697,7 +735,6 @@ namespace EclipseCheck
                 bool magicClass = false, magicZip = false;
                 if (!isClassExt && !isText && !isArcName)
                 {
-                    // Быстрый 4-байтовый тест без распаковки мелких PNG/OGG/TTF ассетов
                     if (len < 4) continue;
                     try
                     {
@@ -1199,7 +1236,7 @@ function Load-ExternalSignatures {
     } elseif (-not [string]::IsNullOrWhiteSpace($RemoteSignaturesUrl)) {
         try {
             $req = [System.Net.HttpWebRequest]::Create($RemoteSignaturesUrl)
-            $req.Method = 'GET'; $req.Timeout = 8000; $req.ReadWriteTimeout = 8000; $req.UserAgent = 'ECLIPSE-ModCheck/3.0'
+            $req.Method = 'GET'; $req.Timeout = 8000; $req.ReadWriteTimeout = 8000; $req.UserAgent = 'ECLIPSE-ModCheck/4.0'
             $resp = $req.GetResponse()
             try {
                 $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
@@ -1340,6 +1377,91 @@ function Get-AstrumRuleHit {
     return $null
 }
 
+function Get-CheatScore {
+    param(
+        [string]$Path,
+        $ScanRes,
+        $RuleHit,
+        [bool]$IsForged,
+        [bool]$IsHybrid
+    )
+    $score = 0
+    $reasons = [System.Collections.Generic.List[string]]::new()
+
+    if ($IsForged) {
+        $score = [Math]::Max($score, 10)
+        $reasons.Add('Подделка хэша (SHA-1 совпал, SHA-512 нет)')
+    }
+    if ($RuleHit) {
+        $rn = [string]$RuleHit.Rule
+        if ($rn -match '3\.2|АВТООТКАЗ') {
+            $score = [Math]::Max($score, 10)
+            $reasons.Add($rn)
+        } elseif ($rn -match 'ХРАНЕНИЕ OK') {
+            $score = [Math]::Max($score, 7)
+            $reasons.Add('ИСП. 3.3')
+        } elseif ($rn -match '3\.3') {
+            $score = [Math]::Max($score, 9)
+            $reasons.Add('БАН 3.3')
+        }
+    }
+    if ($IsHybrid) {
+        $score = [Math]::Max($score, 8)
+        $reasons.Add('Гибрид mod+plugin')
+    }
+    if ($ScanRes) {
+        $isPureLib = $ScanRes.IsLibPath -and -not $ScanRes.HasModManifest -and -not $ScanRes.HasPluginManifest
+        $critCount = $ScanRes.CriticalHits.Count
+        if ($critCount -ge 2) {
+            $score = [Math]::Max($score, 10)
+            $reasons.Add("$critCount CRITICAL")
+        } elseif ($critCount -eq 1) {
+            $score = [Math]::Max($score, 9)
+            $reasons.Add('1 CRITICAL')
+        }
+        foreach ($bh in $ScanRes.BehaviorHits) {
+            if ($bh -match 'Подмена известного modId') {
+                $score = [Math]::Max($score, 10); $reasons.Add('Подмена modId')
+            } elseif ($bh -match 'Attach API|Встроенный исполняемый|discord\.com/api/webhooks|discordapp\.com/api/webhooks|api\.telegram\.org/bot|hooks\.slack\.com/services|downloadstring|downloadfile|invoke-webrequest|-encodedcommand|wscript\.shell|certutil|bitsadmin|HTTP-скачивание') {
+                $score = [Math]::Max($score, 9); $reasons.Add('Опасное поведение/сеть/exe')
+            } elseif ($bh -match 'Оболочка \(Hollow shell\)|Runtime\.exec|defineClass|System\.load|HTTP POST \+ чтение|Незадекларированный вложенный') {
+                $score = [Math]::Max($score, 8); $reasons.Add('Инжект/дроп/shell')
+            } elseif ($bh -match 'Подмена пакета com\.sun\.\*') {
+                $score = [Math]::Max($score, 7); $reasons.Add('com.sun.*')
+            }
+        }
+        foreach ($fl in $ScanRes.IntegrityFlags) {
+            if ($fl -match 'Скрытые записи ZIP') {
+                $score = [Math]::Max($score, 8); $reasons.Add('Скрытые PK')
+            } elseif ($fl -match 'Битые \.class') {
+                $score = [Math]::Max($score, 7); $reasons.Add('Битые .class')
+            } elseif ($fl -match 'Дубликаты путей' -and ($ScanRes.HasModManifest -or -not $isPureLib)) {
+                $score = [Math]::Max($score, 6); $reasons.Add('Дубли ZIP')
+            }
+        }
+        if (-not $isPureLib) {
+            $hasObfSig = $false
+            foreach ($oh in $ScanRes.ObfHits) { if ($oh.StartsWith('Обфускатор:')) { $hasObfSig = $true; break } }
+            if ($hasObfSig) {
+                $score = [Math]::Max($score, 6); $reasons.Add('Чит-обфускатор')
+            } elseif ($ScanRes.ObfHits.Count -ge 3) {
+                $score = [Math]::Max($score, 6); $reasons.Add("Обфускация ($($ScanRes.ObfHits.Count))")
+            } elseif ($ScanRes.ObfHits.Count -ge 1) {
+                $score = [Math]::Max($score, 4); $reasons.Add("Обфускация ($($ScanRes.ObfHits.Count))")
+            }
+        }
+        if ($score -eq 0 -and $ScanRes.ApiHits.Count -gt 0) {
+            $hasRobot = $false
+            foreach ($ah in $ScanRes.ApiHits) { if ($ah -match 'Robot') { $hasRobot = $true; break } }
+            $score = if ($hasRobot) { 2 } else { 1 }
+        }
+    }
+    return [PSCustomObject]@{
+        Score = [Math]::Min(10, $score)
+        Tags  = @($reasons | Select-Object -Unique)
+    }
+}
+
 function Wait-TaskWithTopProgress {
     param($Task, [EclipseCheck.ProgressState]$State, [string]$Activity, [System.Threading.CancellationTokenSource]$Cts)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -1447,7 +1569,7 @@ function Query-ModrinthChunked {
     param([string[]]$Sha1List)
     $map = @{}
     if (-not $Sha1List -or $Sha1List.Count -eq 0) { return $map }
-    $hdr = @{ 'User-Agent' = 'ECLIPSE-ModCheck/3.0' }; $verByHash = @{}; $failedChunks = 0
+    $hdr = @{ 'User-Agent' = 'ECLIPSE-ModCheck/4.0' }; $verByHash = @{}; $failedChunks = 0
     for ($i = 0; $i -lt $Sha1List.Count; $i += 250) {
         $end = [Math]::Min($i + 249, $Sha1List.Count - 1)
         $body = '{"hashes":[' + ((@($Sha1List[$i..$end]) | ForEach-Object { '"' + $_ + '"' }) -join ',') + '],"algorithm":"sha1"}'
@@ -1616,8 +1738,8 @@ try {
         }
         $devNote = if ($IncludeDevCaches) { '' } else { ', dev-кэши (.gradle/.m2/node_modules/.git)' }
         Write-Host "  Диски: $($rootsList -join ', ') | Лимит архива: $MaxArchiveMB MB" -ForegroundColor DarkGray
-        Write-Host "  Пропуск: ReparsePoint, OneDrive-заглушки, WinSxS/Installer/servicing$devNote" -ForegroundColor DarkGray
-        Write-Host "  Скрытые/системные (AppData, ProgramData, `$Recycle.Bin) ЧИТАЮТСЯ." -ForegroundColor DarkGray
+        Write-Host "  Пропуск: ReparsePoint, OneDrive-заглушки, `$I*, .filepart, WinSxS/Installer/servicing$devNote" -ForegroundColor DarkGray
+        Write-Host "  Скрытые/системные (AppData, ProgramData, `$Recycle.Bin `$R*) ЧИТАЮТСЯ." -ForegroundColor DarkGray
     }
     if ($rootsList.Count -eq 0) { Write-Host "  Нет доступных папок или дисков для проверки." -ForegroundColor Yellow; exit 0 }
 
@@ -1648,7 +1770,6 @@ try {
     }
     if ($dupCount -gt 0) { Write-Host "  Объединено дубликатов по SHA-512: $dupCount (уникальных: $($hashes.Count))" -ForegroundColor DarkGray }
 
-    # Modrinth API запрашивается только для не-библиотечных путей (экономит десятки HTTP-пакетов)
     $sha1s = @($hashes | Where-Object { $_.Sha1 -and -not $_.IsLibPath } | ForEach-Object { $_.Sha1 } | Select-Object -Unique)
     Write-Progress -Activity "ECLIPSE Mod Check - Шаг 2/3: Modrinth" -Status "Запрос $($sha1s.Count) хэшей к api.modrinth.com..." -PercentComplete -1
     $mrMap = Query-ModrinthChunked -Sha1List $sha1s
@@ -1660,18 +1781,19 @@ try {
     $verified = [System.Collections.Generic.List[psobject]]::new()
     $chance = [System.Collections.Generic.List[psobject]]::new()
     $unknownMap = @{}
-    $ruleHits = [System.Collections.Generic.List[psobject]]::new()
+    $ruleHitByPath = @{}
     $ruleHitPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $forged = [System.Collections.Generic.List[string]]::new()
+    $forgedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $originByPath = @{}
 
     foreach ($h in $hashes) {
         $hashByPath[$h.Path] = $h
         $mr = if (-not $h.IsLibPath -and $h.Sha1 -and $mrMap.ContainsKey($h.Sha1)) { $mrMap[$h.Sha1] } else { $null }
-        if ($mr -and $mr.Sha512.Count -gt 0 -and $h.Sha512 -and ($mr.Sha512 -notcontains $h.Sha512)) { $forged.Add($h.Path); $mr = $null }
+        if ($mr -and $mr.Sha512.Count -gt 0 -and $h.Sha512 -and ($mr.Sha512 -notcontains $h.Sha512)) { [void]$forgedSet.Add($h.Path); $mr = $null }
         $rh = Get-AstrumRuleHit -FilePath $h.Path -Slug $(if ($mr) { $mr.Slug } else { '' }) -ModName $(if ($mr) { $mr.Name } else { '' }) -ModIds @() -NestedNames @()
         if ($rh) {
             [void]$ruleHitPaths.Add($h.Path)
-            $ruleHits.Add([PSCustomObject]@{ Path = $h.Path; Rule = $rh.Rule; Detail = $rh.Detail; Sha256 = $h.Sha256; Size = $h.Size })
+            $ruleHitByPath[$h.Path] = [PSCustomObject]@{ Path = $h.Path; Rule = $rh.Rule; Detail = $rh.Detail; Sha256 = $h.Sha256; Size = $h.Size }
         }
         if ($mr) {
             if ($mr.Downloads -ge $AutoTrustDownloads) { $verified.Add([PSCustomObject]@{ Path = $h.Path; Name = $mr.Name; Downloads = $mr.Downloads }); continue }
@@ -1682,6 +1804,7 @@ try {
             if (-not $h.IsLibPath) {
                 $fnLow = [System.IO.Path]::GetFileName($h.Path).ToLowerInvariant()
                 $origin = if ($launcherIdx.ContainsKey($fnLow)) { $launcherIdx[$fnLow] } elseif ([EclipseCheck.FileCollector]::IsHotFolder($h.Path)) { Format-OriginLabel ([EclipseCheck.NativeAds]::ReadZoneOrigin($h.Path)) } else { 'Нет метки' }
+                $originByPath[$h.Path] = $origin
                 $unknownMap[$h.Path] = [PSCustomObject]@{ Path = $h.Path; Origin = $origin; Sha256 = $h.Sha256; Size = $h.Size }
             }
             $toScan.Add($h.Path)
@@ -1697,40 +1820,39 @@ try {
         $scanRes = @(Wait-TaskWithTopProgress -Task $scanTask -State $sState -Activity "ECLIPSE Mod Check - Шаг 3/3: Скан ($($scanArr.Length) JAR)" -Cts $cts | Where-Object { $null -ne $_ })
     }
 
-    $critical = [System.Collections.Generic.List[psobject]]::new()
-    $behavior = [System.Collections.Generic.List[psobject]]::new()
-    $plugins  = [System.Collections.Generic.List[string]]::new()
-    $hybrids  = [System.Collections.Generic.List[string]]::new()
-    $obfList  = [System.Collections.Generic.List[psobject]]::new()
-    $errors   = [System.Collections.Generic.List[psobject]]::new()
-    $apiInfo  = [System.Collections.Generic.List[psobject]]::new()
+    $scanByPath = @{}
+    $plugins = [System.Collections.Generic.List[string]]::new()
+    $hybridsSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $errors = [System.Collections.Generic.List[psobject]]::new()
     $libCleanCount = 0
 
     foreach ($r in $scanRes) {
         if ($r.Error) { $errors.Add([PSCustomObject]@{ Path = $r.Path; Error = $r.Error }); continue }
+        $scanByPath[$r.Path] = $r
         $inModsPath = ($r.Path -match '(?i)[\\/]mods([\\/]|$)')
-        if ($r.HasPluginManifest -and $r.HasModManifest) { $hybrids.Add($r.Path) }
-        elseif ($r.HasPluginManifest -and -not $r.HasModManifest -and -not $inModsPath) { [void]$unknownMap.Remove($r.Path); $plugins.Add($r.Path); continue }
+        if ($r.HasPluginManifest -and $r.HasModManifest) { [void]$hybridsSet.Add($r.Path) }
+        elseif ($r.HasPluginManifest -and -not $r.HasModManifest -and -not $inModsPath) {
+            [void]$unknownMap.Remove($r.Path)
+            $plugins.Add($r.Path)
+            continue
+        }
 
         if (-not $ruleHitPaths.Contains($r.Path) -and ($r.ModIds.Count -gt 0 -or $r.NestedNames.Count -gt 0)) {
             $rh2 = Get-AstrumRuleHit -FilePath $r.Path -Slug '' -ModName '' -ModIds $r.ModIds.ToArray() -NestedNames $r.NestedNames.ToArray()
             if ($rh2) {
                 [void]$ruleHitPaths.Add($r.Path); $hi = $hashByPath[$r.Path]
-                $ruleHits.Add([PSCustomObject]@{ Path = $r.Path; Rule = $rh2.Rule; Detail = "$($rh2.Detail) [modId / вложенный JAR]"; Sha256 = $(if ($hi) { $hi.Sha256 } else { '' }); Size = $(if ($hi) { $hi.Size } else { 0 }) })
+                $ruleHitByPath[$r.Path] = [PSCustomObject]@{ Path = $r.Path; Rule = $rh2.Rule; Detail = "$($rh2.Detail) [modId / вложенный JAR]"; Sha256 = $(if ($hi) { $hi.Sha256 } else { '' }); Size = $(if ($hi) { $hi.Size } else { 0 }) }
             }
         }
         $isPureLib = $r.IsLibPath -and -not $r.HasModManifest -and -not $r.HasPluginManifest
-        if ($r.CriticalHits.Count -gt 0) { $critical.Add($r) }
-        if ($r.BehaviorHits.Count -gt 0 -or ($r.IntegrityFlags.Count -gt 0 -and (-not $isPureLib -or $r.HasHighRiskBehavior))) { $behavior.Add($r) }
         if ($isPureLib) {
-            if ($r.CriticalHits.Count -eq 0 -and $r.BehaviorHits.Count -eq 0 -and -not $r.HasHighRiskBehavior -and -not $ruleHitPaths.Contains($r.Path)) { $libCleanCount++ }
+            if ($r.CriticalHits.Count -eq 0 -and $r.BehaviorHits.Count -eq 0 -and -not $r.HasHighRiskBehavior -and -not $ruleHitPaths.Contains($r.Path)) {
+                [void]$unknownMap.Remove($r.Path)
+                $libCleanCount++
+            }
             continue
         }
-        if ($r.ObfHits.Count -gt 0) { $obfList.Add($r) }
-        if ($r.ApiHits.Count -gt 0) { $apiInfo.Add($r) }
     }
-    $unknown = [System.Collections.Generic.List[psobject]]::new()
-    foreach ($u in $unknownMap.Values) { $unknown.Add($u) }
 
     $allScannedPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($ah in $allHashes) { if ($ah.Path) { [void]$allScannedPaths.Add($ah.Path) } }
@@ -1779,9 +1901,12 @@ try {
                 foreach ($eh in $eHashes) {
                     $hashByPath[$eh.Path] = $eh
                     $emr = if ($eh.Sha1 -and $eMrMap.ContainsKey($eh.Sha1)) { $eMrMap[$eh.Sha1] } else { $null }
-                    if ($emr -and $emr.Sha512.Count -gt 0 -and $eh.Sha512 -and ($emr.Sha512 -notcontains $eh.Sha512)) { $forged.Add($eh.Path); $emr = $null }
+                    if ($emr -and $emr.Sha512.Count -gt 0 -and $eh.Sha512 -and ($emr.Sha512 -notcontains $eh.Sha512)) { [void]$forgedSet.Add($eh.Path); $emr = $null }
                     $erh = Get-AstrumRuleHit -FilePath $eh.Path -Slug $(if ($emr) { $emr.Slug } else { '' }) -ModName $(if ($emr) { $emr.Name } else { '' }) -ModIds @() -NestedNames @()
-                    if ($erh -and -not $ruleHitPaths.Contains($eh.Path)) { [void]$ruleHitPaths.Add($eh.Path); $ruleHits.Add([PSCustomObject]@{ Path = $eh.Path; Rule = $erh.Rule; Detail = "$($erh.Detail) [JVM/хэндл]"; Sha256 = $eh.Sha256; Size = $eh.Size }) }
+                    if ($erh -and -not $ruleHitPaths.Contains($eh.Path)) {
+                        [void]$ruleHitPaths.Add($eh.Path)
+                        $ruleHitByPath[$eh.Path] = [PSCustomObject]@{ Path = $eh.Path; Rule = $erh.Rule; Detail = "$($erh.Detail) [JVM/хэндл]"; Sha256 = $eh.Sha256; Size = $eh.Size }
+                    }
                     if ($emr -and $emr.Downloads -ge $AutoTrustDownloads) { continue }
                     $eToScan.Add($eh.Path)
                 }
@@ -1790,101 +1915,223 @@ try {
                     $eScanTask = [EclipseCheck.Scanner]::StartScanTask([string[]]$eToScan.ToArray(), $ac, $MaxThreads, $esState, $cts.Token)
                     foreach ($er in @(Wait-TaskWithTopProgress -Task $eScanTask -State $esState -Activity "ECLIPSE Mod Check - Скан (JVM/хэндлы)" -Cts $cts | Where-Object { $null -ne $_ })) {
                         if ($er.Error) { $errors.Add([PSCustomObject]@{ Path = $er.Path; Error = $er.Error }); continue }
+                        $scanByPath[$er.Path] = $er
+                        if ($er.HasPluginManifest -and $er.HasModManifest) { [void]$hybridsSet.Add($er.Path) }
                         if (-not $ruleHitPaths.Contains($er.Path) -and ($er.ModIds.Count -gt 0 -or $er.NestedNames.Count -gt 0)) {
                             $erh2 = Get-AstrumRuleHit -FilePath $er.Path -Slug '' -ModName '' -ModIds $er.ModIds.ToArray() -NestedNames $er.NestedNames.ToArray()
-                            if ($erh2) { [void]$ruleHitPaths.Add($er.Path); $ehi = $hashByPath[$er.Path]; $ruleHits.Add([PSCustomObject]@{ Path = $er.Path; Rule = $erh2.Rule; Detail = "$($erh2.Detail) [JVM/хэндл, modId/вложенный JAR]"; Sha256 = $(if ($ehi) { $ehi.Sha256 } else { '' }); Size = $(if ($ehi) { $ehi.Size } else { 0 }) }) }
+                            if ($erh2) {
+                                [void]$ruleHitPaths.Add($er.Path); $ehi = $hashByPath[$er.Path]
+                                $ruleHitByPath[$er.Path] = [PSCustomObject]@{ Path = $er.Path; Rule = $erh2.Rule; Detail = "$($erh2.Detail) [JVM/хэндл, modId/вложенный JAR]"; Sha256 = $(if ($ehi) { $ehi.Sha256 } else { '' }); Size = $(if ($ehi) { $ehi.Size } else { 0 }) }
+                            }
                         }
-                        if ($er.CriticalHits.Count -gt 0) { $critical.Add($er) }
-                        if ($er.BehaviorHits.Count -gt 0 -or $er.IntegrityFlags.Count -gt 0) { $behavior.Add($er) }
-                        if ($er.ObfHits.Count -gt 0) { $obfList.Add($er) }
-                        if ($er.ApiHits.Count -gt 0) { $apiInfo.Add($er) }
                     }
                 }
             }
         }
     }
 
+    # --- Оценка 1-10 для всех проверенных кандидатов ---
+    $evalPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $scanByPath.Keys) { [void]$evalPaths.Add($p) }
+    foreach ($p in $ruleHitByPath.Keys) { [void]$evalPaths.Add($p) }
+    foreach ($p in $forgedSet) { [void]$evalPaths.Add($p) }
+
+    $suspicious = [System.Collections.Generic.List[psobject]]::new()
+    $borderline = [System.Collections.Generic.List[psobject]]::new()
+    $pluginsSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($pl in $plugins) { [void]$pluginsSet.Add($pl) }
+
+    foreach ($p in $evalPaths) {
+        if ($pluginsSet.Contains($p)) { continue }
+        $sr = if ($scanByPath.ContainsKey($p)) { $scanByPath[$p] } else { $null }
+        $rh = if ($ruleHitByPath.ContainsKey($p)) { $ruleHitByPath[$p] } else { $null }
+        $fg = $forgedSet.Contains($p)
+        $hy = $hybridsSet.Contains($p)
+        $sc = Get-CheatScore -Path $p -ScanRes $sr -RuleHit $rh -IsForged $fg -IsHybrid $hy
+        $isMod = [bool](($sr -and $sr.HasModManifest) -or ($p -match '(?i)[\\/]mods([\\/]|$)'))
+        $hi = if ($hashByPath.ContainsKey($p)) { $hashByPath[$p] } else { $null }
+        $dt = try { (Get-Item -LiteralPath $p -ErrorAction Stop).LastWriteTime.ToString('yyyy-MM-dd HH:mm') } catch { '?' }
+        $orig = if ($originByPath.ContainsKey($p)) { $originByPath[$p] } else { 'Нет метки' }
+
+        $item = [PSCustomObject]@{
+            Path     = $p
+            Score    = $sc.Score
+            Tags     = $sc.Tags
+            IsMod    = $isMod
+            ScanRes  = $sr
+            RuleHit  = $rh
+            IsForged = $fg
+            IsHybrid = $hy
+            Size     = $(if ($hi) { $hi.Size } else { 0 })
+            Sha256   = $(if ($hi) { $hi.Sha256 } else { '' })
+            Date     = $dt
+            Origin   = $orig
+        }
+        if ($sc.Score -ge 6) { $suspicious.Add($item) }
+        elseif ($sc.Score -ge 4) { $borderline.Add($item) }
+    }
+
+    $suspSorted = @($suspicious | Sort-Object @{Expression='Score';Descending=$true}, @{Expression='IsMod';Descending=$true}, 'Path')
+    $bordSorted = @($borderline | Sort-Object @{Expression='Score';Descending=$true}, @{Expression='IsMod';Descending=$true}, 'Path')
+
+    $suspPathSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($s in $suspSorted) { [void]$suspPathSet.Add($s.Path) }
+
+    $unknownMods = [System.Collections.Generic.List[string]]::new()
+    foreach ($u in $unknownMap.Values) {
+        if ($suspPathSet.Contains($u.Path)) { continue }
+        $sr = if ($scanByPath.ContainsKey($u.Path)) { $scanByPath[$u.Path] } else { $null }
+        $isMod = [bool](($sr -and $sr.HasModManifest) -or ($u.Path -match '(?i)[\\/]mods([\\/]|$)'))
+        if ($isMod) { $unknownMods.Add($u.Path) }
+    }
+
+    $chanceMods = [System.Collections.Generic.List[psobject]]::new()
+    foreach ($c in $chance) {
+        if (-not $suspPathSet.Contains($c.Path)) { $chanceMods.Add($c) }
+    }
+
+    # --- Формирование двух файлов отчёта ---
+    $outDir = if ($env:SystemDrive) { "$($env:SystemDrive)\SS" } else { 'C:\SS' }
+    if (-not (Test-Path -LiteralPath $outDir -PathType Container)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
+    $ts = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
+    $outFile = Join-Path $outDir "EclipseCheck_$ts.txt"
+    $detFile = Join-Path $outDir "EclipseCheck_${ts}_details.txt"
+    $suf = 2
+    while ((Test-Path -LiteralPath $outFile) -or (Test-Path -LiteralPath $detFile)) {
+        $outFile = Join-Path $outDir "EclipseCheck_${ts}_$suf.txt"
+        $detFile = Join-Path $outDir "EclipseCheck_${ts}_${suf}_details.txt"
+        $suf++
+    }
+
     $rep = [System.Collections.Generic.List[string]]::new()
+    $det = [System.Collections.Generic.List[string]]::new()
     function Out-Line { param([string]$Text, [ConsoleColor]$Color = 'Gray', [switch]$FileOnly); $safe = Format-Safe $Text; if (-not $FileOnly) { Write-Host $safe -ForegroundColor $Color }; $rep.Add($safe) }
-    function Out-Dupes { param([string]$Path, [switch]$FileOnly); if ($Path -and $dupesByPrimary.ContainsKey($Path)) { foreach ($dp in $dupesByPrimary[$Path]) { Out-Line "      [копия] $dp" DarkGray -FileOnly:$FileOnly } } }
+    function Det-Line { param([string]$Text); $det.Add((Format-Safe $Text)) }
 
     $autoVerifiedCount = @($verified | Where-Object { $_.Downloads -ge $AutoTrustDownloads }).Count
     Write-Host ""
     Out-Line "========================================================================" White
-    Out-Line "  ИТОГ ПРОВЕРКИ ECLIPSE / AstrumMC  |  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" White
+    Out-Line "  ИТОГ ПРОВЕРКИ ECLIPSE / AstrumMC v4  |  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" White
     Out-Line "========================================================================" White
-    Out-Line "  Файлов найдено: $($files.Length) | Дублей по SHA-512: $dupCount | Уникальных: $($hashes.Count)" Gray
+    Out-Line "  Файлов: $($files.Length) | Уникальных: $($hashes.Count) | Дублей по SHA-512: $dupCount" Gray
     Out-Line "  Modrinth >=100k: $autoVerifiedCount | Скан кода: $($scanArr.Length + $extraScannedCount) | Чистых [LIB]: $libCleanCount" Gray
-    Out-Line "  Правила 3.2/3.3: $($ruleHits.Count) | Сигнатуры: $($critical.Count) | Поведение/ZIP: $($behavior.Count)" $(if ($ruleHits.Count + $critical.Count + $behavior.Count -gt 0) { 'Red' } else { 'Green' })
-    Out-Line "  Неизвестные: $($unknown.Count) | Мало скачиваний (<$ChanceThreshold): $($chance.Count) | Обфускация: $($obfList.Count)" Yellow
-    Out-Line "  Гибриды mod+plugin: $($hybrids.Count) | Плагины: $($plugins.Count) | Ошибки: $($errors.Count)" DarkGray
+    Out-Line "  Подозрительных (6-10/10): $($suspSorted.Count) | Пограничных (4-5/10): $($bordSorted.Count)" $(if ($suspSorted.Count -gt 0) { 'Red' } else { 'Green' })
+    Out-Line "  Модов (<=5/10): $($unknownMods.Count + $chanceMods.Count) | Плагинов: $($plugins.Count) | Ошибок: $($errors.Count)" DarkGray
     Out-Line "  Папок: $($colRes.ScannedDirs) | Без доступа: $($colRes.DeniedDirs) | >${MaxArchiveMB}MB: $($colRes.Oversized.Count) | Облако: $($colRes.CloudSkipped.Count)" DarkGray
+    Out-Line "  Детали (сигнатуры, классы, SHA-256): $detFile" Cyan
     Out-Line ""
 
-    if ($forged.Count -gt 0) { Out-Line "[!] ПОДДЕЛКА ХЭША (SHA-1 совпал, SHA-512 НЕТ!):" Red; foreach ($f in $forged) { Out-Line "    - $f" Red; Out-Dupes $f }; Out-Line "" }
-    if ($ruleHits.Count -gt 0) {
-        Out-Line "[!] СОВПАДЕНИЯ С ПРАВИЛАМИ ASTRUMMC (3.2 / 3.3 / АВТООТКАЗ ECLIPSE):" Red
-        foreach ($x in $ruleHits) {
-            $dt = try { (Get-Item -LiteralPath $x.Path -ErrorAction Stop).LastWriteTime.ToString('yyyy-MM-dd HH:mm') } catch { '?' }
-            Out-Line "    [$($x.Rule)] $($x.Path) | $dt | $($x.Size) Б | SHA256: $($x.Sha256)" Red
-            Out-Line "      Причина: $($x.Detail)" Gray; Out-Dupes $x.Path
+    # 1. ПОДОЗРИТЕЛЬНЫЕ (6-10/10)
+    if ($suspSorted.Count -gt 0) {
+        Out-Line "[!] ПОДОЗРИТЕЛЬНЫЕ (6-10/10, отсортировано по баллу, моды выше):" Red
+        $idx = 0
+        foreach ($s in $suspSorted) {
+            $tag = if ($s.IsMod) { '[МОД] ' } else { '' }
+            $clr = if ($s.Score -ge 9) { 'Red' } elseif ($s.Score -ge 7) { 'Magenta' } else { 'Yellow' }
+            Out-Line ("  [{0}/10] {1}{2}" -f $s.Score, $tag, $s.Path) $clr -FileOnly:($idx -ge 60)
+            $idx++
+        }
+        if ($suspSorted.Count -gt 60) { Write-Host "  ... и ещё $($suspSorted.Count - 60) (полный список в $outFile)" -ForegroundColor Yellow }
+        Out-Line ""
+    }
+
+    # 2. МОДЫ (<= 5/10)
+    if ($unknownMods.Count -gt 0 -or $chanceMods.Count -gt 0) {
+        Out-Line "[?] МОДЫ (<= 5/10 — неизвестные и < $ChanceThreshold скач. на Modrinth):" Cyan
+        foreach ($p in ($unknownMods | Sort-Object)) { Out-Line "  $p" Gray -FileOnly }
+        foreach ($c in ($chanceMods | Sort-Object 'Downloads')) { Out-Line "  $($c.Path) ($($c.Name), $($c.Downloads) скач.)" Cyan -FileOnly }
+        Write-Host "  (список модов записан в файл: $($unknownMods.Count + $chanceMods.Count) шт.)" -ForegroundColor DarkGray
+        Out-Line ""
+    }
+
+    # 3. JVM / ХЭНДЛЫ
+    if ($jvmFindings.Count -gt 0 -or $handleJars.Count -gt 0) {
+        Out-Line "[!] JVM / ХЭНДЛЫ javaw.exe:" Red
+        foreach ($j in $jvmFindings) { Out-Line "  $j" Red }
+        foreach ($hj in $handleJars) { Out-Line "  $hj" Yellow }
+        Out-Line ""
+    }
+
+    # 4. ПЛАГИНЫ
+    if ($plugins.Count -gt 0) {
+        Out-Line "[i] ПЛАГИНЫ (чистые plugin.yml вне mods/ и горячих папок): $($plugins.Count)" DarkGray
+        foreach ($pl in ($plugins | Sort-Object)) { Out-Line "  $pl" DarkGray -FileOnly }
+        Out-Line ""
+    }
+
+    # 5. КОПИИ
+    if ($dupesByPrimary.Count -gt 0) {
+        Out-Line "[i] КОПИИ (дубликаты по SHA-512): $dupCount" DarkGray
+        foreach ($kv in $dupesByPrimary.GetEnumerator()) {
+            foreach ($dp in $kv.Value) { Out-Line "  $dp" DarkGray -FileOnly }
         }
         Out-Line ""
     }
-    if ($critical.Count -gt 0) {
-        Out-Line "[!] КРИТИЧЕСКИЕ СИГНАТУРЫ ЧИТОВ ВНУТРИ JAR:" Red
-        foreach ($r in $critical) { Out-Line "    - $($r.Path)" White; Out-Dupes $r.Path; foreach ($h in ($r.CriticalHits | Select-Object -First 12)) { Out-Line "      * $h" Red } }
+
+    # 6. НЕДОСТУПНЫЕ / ОШИБКИ / >200MB / ОБЛАКО
+    if ($errors.Count -gt 0 -or $colRes.Oversized.Count -gt 0 -or $colRes.CloudSkipped.Count -gt 0) {
+        Out-Line "[i] НЕДОСТУПНЫЕ / ОШИБКИ / >${MaxArchiveMB}MB / ОБЛАКО:" DarkGray
+        foreach ($e in $errors) { Out-Line "  [ОШИБКА] $($e.Path): $($e.Error)" DarkGray -FileOnly }
+        foreach ($ov in $colRes.Oversized) { Out-Line "  [>${MaxArchiveMB}MB] $ov" DarkGray -FileOnly }
+        foreach ($cs in $colRes.CloudSkipped) { Out-Line "  [ОБЛАКО] $cs" DarkGray -FileOnly }
         Out-Line ""
     }
-    if ($behavior.Count -gt 0) {
-        Out-Line "[!] ПОДОЗРИТЕЛЬНОЕ ПОВЕДЕНИЕ / ЦЕЛОСТНОСТЬ ZIP (проверить вручную):" Magenta
-        foreach ($r in $behavior) { Out-Line "    - $($r.Path)" White; Out-Dupes $r.Path; foreach ($h in ((@($r.IntegrityFlags) + @($r.BehaviorHits)) | Select-Object -First 10)) { Out-Line "      * $h" Magenta } }
-        Out-Line ""
+
+    # --- Детальный файл ---
+    Det-Line "========================================================================"
+    Det-Line "  ДЕТАЛЬНЫЙ ОТЧЁТ ECLIPSE / AstrumMC v4  |  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+    Det-Line "========================================================================"
+    Det-Line ""
+    Det-Line "### ПОДОЗРИТЕЛЬНЫЕ (6-10/10): $($suspSorted.Count)"
+    foreach ($s in $suspSorted) {
+        $modLabel = if ($s.IsMod) { 'МОД' } else { 'JAR/ZIP' }
+        $tagsStr = if ($s.Tags.Count -gt 0) { $s.Tags -join ', ' } else { '-' }
+        Det-Line "[$($s.Score)/10] [$modLabel] $($s.Path)"
+        Det-Line "  Теги: $tagsStr"
+        Det-Line "  Дата: $($s.Date) | Размер: $($s.Size) Б | SHA-256: $($s.Sha256) | Источник: $($s.Origin)"
+        if ($s.RuleHit) { Det-Line "  Правило: [$($s.RuleHit.Rule)] $($s.RuleHit.Detail)" }
+        if ($s.ScanRes) {
+            if ($s.ScanRes.ModIds.Count -gt 0) { Det-Line "  modId: $($s.ScanRes.ModIds -join ', ')" }
+            if ($s.ScanRes.CriticalHits.Count -gt 0) {
+                Det-Line "  CRITICAL:"
+                foreach ($ch in $s.ScanRes.CriticalHits) { Det-Line "    * $ch" }
+            }
+            if ($s.ScanRes.BehaviorHits.Count -gt 0) {
+                Det-Line "  Поведение:"
+                foreach ($bh in $s.ScanRes.BehaviorHits) { Det-Line "    * $bh" }
+            }
+            if ($s.ScanRes.IntegrityFlags.Count -gt 0) {
+                Det-Line "  Целостность ZIP:"
+                foreach ($fl in $s.ScanRes.IntegrityFlags) { Det-Line "    * $fl" }
+            }
+            if ($s.ScanRes.ObfHits.Count -gt 0) {
+                Det-Line "  Обфускация:"
+                foreach ($oh in $s.ScanRes.ObfHits) { Det-Line "    * $oh" }
+            }
+        }
+        Det-Line ""
     }
-    if ($hybrids.Count -gt 0) { Out-Line "[!] ГИБРИДЫ (plugin.yml + мод-манифест одновременно):" Yellow; foreach ($h in $hybrids) { Out-Line "    - $h" Yellow; Out-Dupes $h }; Out-Line "" }
-    if ($obfList.Count -gt 0) {
-        Out-Line "[?] СИЛЬНАЯ ОБФУСКАЦИЯ (для визуалов бывает нормой - перепроверить):" DarkYellow
-        $idx = 0; foreach ($r in $obfList) { $fo = ($idx -ge 40); Out-Line "    - $($r.Path)" White -FileOnly:$fo; Out-Dupes $r.Path -FileOnly:$fo; foreach ($h in $r.ObfHits) { Out-Line "      * $h" DarkYellow -FileOnly:$fo }; $idx++ }
-        if ($obfList.Count -gt 40) { Write-Host "    ... и ещё $($obfList.Count - 40) (полный список в файле отчёта)" -ForegroundColor DarkYellow }
-        Out-Line ""
+
+    if ($bordSorted.Count -gt 0) {
+        Det-Line "### ПОГРАНИЧНЫЕ (4-5/10): $($bordSorted.Count)"
+        foreach ($b in $bordSorted) {
+            $modLabel = if ($b.IsMod) { 'МОД' } else { 'JAR/ZIP' }
+            $tagsStr = if ($b.Tags.Count -gt 0) { $b.Tags -join ', ' } else { '-' }
+            Det-Line "[$($b.Score)/10] [$modLabel] $($b.Path) | Теги: $tagsStr"
+            Det-Line "  Дата: $($b.Date) | Размер: $($b.Size) Б | SHA-256: $($b.Sha256) | Источник: $($b.Origin)"
+            if ($b.ScanRes -and $b.ScanRes.ObfHits.Count -gt 0) {
+                foreach ($oh in $b.ScanRes.ObfHits) { Det-Line "    * $oh" }
+            }
+        }
+        Det-Line ""
     }
-    if ($chance.Count -gt 0) {
-        Out-Line "[?] НА MODRINTH, НО МАЛО СКАЧИВАНИЙ (< $ChanceThreshold):" Cyan
-        $idx = 0; foreach ($c in $chance) { $fo = ($idx -ge 40); Out-Line "    - $($c.Name) ($($c.Downloads) скач.) -> $($c.Path)" Cyan -FileOnly:$fo; Out-Dupes $c.Path -FileOnly:$fo; $idx++ }
-        if ($chance.Count -gt 40) { Write-Host "    ... и ещё $($chance.Count - 40) (полный список в файле отчёта)" -ForegroundColor Cyan }
-        Out-Line ""
-    }
-    if ($unknown.Count -gt 0) {
-        Out-Line "[?] НЕ НАЙДЕНЫ НА MODRINTH (проверить источник и открыть в Recaf):" Yellow
-        $idx = 0; foreach ($u in $unknown) { $fo = ($idx -ge 100); Out-Line "    - $($u.Path) | $($u.Size) Б | источник: $($u.Origin)" Gray -FileOnly:$fo; Out-Dupes $u.Path -FileOnly:$fo; $idx++ }
-        if ($unknown.Count -gt 100) { Write-Host "    ... и ещё $($unknown.Count - 100) (полный список в файле отчёта)" -ForegroundColor Yellow }
-        Out-Line ""
-    }
-    if ($apiInfo.Count -gt 0) {
-        Out-Line "[i] ОРИЕНТИРЫ API 1.21.11 / 26.1-26.4+ (НЕ автобан, подсказка Recaf):" DarkGray
-        $idx = 0; foreach ($r in $apiInfo) { Out-Line "    - $($r.Path): $(($r.ApiHits | Select-Object -First 6) -join '; ')" DarkGray -FileOnly:($idx -ge 40); $idx++ }
-        if ($apiInfo.Count -gt 40) { Write-Host "    ... и ещё $($apiInfo.Count - 40) (полный список в файле отчёта)" -ForegroundColor DarkGray }
-        Out-Line ""
-    }
-    if ($jvmFindings.Count -gt 0) { Out-Line "[!] ПОДОЗРИТЕЛЬНЫЕ JVM-ФЛАГИ / ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ:" Red; foreach ($j in $jvmFindings) { Out-Line "    - $j" Red }; Out-Line "" }
-    if ($handleJars.Count -gt 0) { Out-Line "[!] ВНЕШНИЕ JAR В ОТКРЫТЫХ ХЭНДЛАХ javaw.exe:" Yellow; foreach ($hj in $handleJars) { Out-Line "    - $hj" Yellow }; Out-Line "" }
-    if ($errors.Count -gt 0) {
-        Out-Line "[!] НЕ УДАЛОСЬ ПРОЧИТАТЬ ФАЙЛЫ:" Red
-        $idx = 0; foreach ($e in $errors) { Out-Line "    - $($e.Path): $($e.Error)" Red -FileOnly:($idx -ge 40); $idx++ }
-        if ($errors.Count -gt 40) { Write-Host "    ... и ещё $($errors.Count - 40) (полный список в файле отчёта)" -ForegroundColor Red }
-        Out-Line ""
-    }
-    if ($colRes.Oversized.Count -gt 0) { Out-Line "[i] ПРОПУЩЕНО ПО РАЗМЕРУ (> $MaxArchiveMB MB):" DarkYellow; $idx = 0; foreach ($ov in $colRes.Oversized) { Out-Line "    - $ov" DarkYellow -FileOnly:($idx -ge 50); $idx++ }; Out-Line "" }
-    if ($colRes.CloudSkipped.Count -gt 0) { Out-Line "[i] ПРОПУЩЕНО (ОБЛАЧНЫЕ ЗАГЛУШКИ ONEDRIVE, БЕЗ СКАЧИВАНИЯ):" DarkGray; $idx = 0; foreach ($cs in $colRes.CloudSkipped) { Out-Line "    - $cs" DarkGray -FileOnly:($idx -ge 30); $idx++ }; Out-Line "" }
 
     try {
-        $outDir = if ($env:SystemDrive) { "$($env:SystemDrive)\SS" } else { 'C:\SS' }
-        if (-not (Test-Path -LiteralPath $outDir -PathType Container)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
-        $ts = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
-        $outFile = Join-Path $outDir "EclipseCheck_$ts.txt"; $suf = 2
-        while (Test-Path -LiteralPath $outFile) { $outFile = Join-Path $outDir "EclipseCheck_${ts}_$suf.txt"; $suf++ }
-        [System.IO.File]::WriteAllLines($outFile, $rep, [System.Text.UTF8Encoding]::new($true))
-        Write-Host "  Отчёт сохранён: $outFile" -ForegroundColor Green
+        $utf8Bom = [System.Text.UTF8Encoding]::new($true)
+        [System.IO.File]::WriteAllLines($outFile, $rep, $utf8Bom)
+        [System.IO.File]::WriteAllLines($detFile, $det, $utf8Bom)
+        Write-Host "  Краткий отчёт:   $outFile" -ForegroundColor Green
+        Write-Host "  Детальный отчёт: $detFile" -ForegroundColor Green
     } catch { Write-Host "  Не удалось сохранить отчёт: $($_.Exception.Message)" -ForegroundColor DarkYellow }
 } finally {
     try { if ($cts) { $cts.Cancel(); $cts.Dispose() } } catch { }
