@@ -6,8 +6,8 @@
 #>
 
 param(
-    [string]$RemoteSignaturesUrl = "",   # Опционально: raw URL на пассивный signatures.json (НЕ код!)
-    [int]$MaxThreads = 0                 # 0 = авто (мягкий режим: 1..4 потока, BelowNormal)
+    [string]$RemoteSignaturesUrl = "https://raw.githubusercontent.com/ferqst/EclipseModCheck/main/signatures.json",
+    [int]$MaxThreads = 0   # 0 = авто (мягкий режим: 1..4 потока, BelowNormal)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,9 +18,6 @@ try {
 } catch { }
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
-# ---------------------------------------------------------------------------
-# 1. ПОНЯТНОЕ ОПИСАНИЕ ДЛЯ ИГРОКА И ПРОВЕРЯЮЩЕГО
-# ---------------------------------------------------------------------------
 function Show-Intro {
     try { Clear-Host } catch { }
     Write-Host "==========================================================================" -ForegroundColor White
@@ -31,7 +28,7 @@ function Show-Intro {
     Write-Host "  1. Ничего не запускает, не удаляет, не меняет файлы и не отключает защиту." -ForegroundColor Gray
     Write-Host "     Не читает пароли, токены, историю браузера и личные переписки." -ForegroundColor Gray
     Write-Host "  2. Находит JAR и скрытые ZIP-архивы (по байтам PK.. в mods, .disabled, .zip)." -ForegroundColor Gray
-    Write-Host "  3. Считает SHA-1 и SHA-512 и сверяет их с официальным Modrinth API" -ForegroundColor Gray
+    Write-Host "  3. Считает SHA-1, SHA-256, SHA-512 и сверяет хэши с Modrinth API" -ForegroundColor Gray
     Write-Host "     (в интернет отправляются только хэши файлов, сами файлы не уходят)." -ForegroundColor Gray
     Write-Host "  4. Проверяет файлы по правилам AstrumMC (3.2 клиенты, 3.3 моды/визуалы," -ForegroundColor Gray
     Write-Host "     исключения Bobby / LabyMod 4 / LunarClient / AutoClicker)." -ForegroundColor Gray
@@ -42,15 +39,11 @@ function Show-Intro {
     Write-Host "     (строго в режиме чтения)." -ForegroundColor Gray
     Write-Host "  7. Выводит результат на экран и сохраняет отчёт в C:\SS\EclipseCheck_*.txt." -ForegroundColor Gray
     Write-Host ""
-    Write-Host "  Нагрузка ограничена (приоритет потоков BelowNormal), чтобы не зависали игры." -ForegroundColor DarkGray
+    Write-Host "  Нагрузка ограничена (потоки BelowNormal), чтобы не зависали игры и Discord." -ForegroundColor DarkGray
     Write-Host "==========================================================================" -ForegroundColor White
     Write-Host ""
 }
 
-# ---------------------------------------------------------------------------
-# 2. C# ДВИЖОК (C# 5.0 для 100% совместимости с PowerShell 5.1 и 7+)
-#    Один проход на каждый файл: Hash + Single-Pass ZIP + Aho-Corasick + ClassFile
-# ---------------------------------------------------------------------------
 $EngineCode = @'
 using System;
 using System.Collections.Generic;
@@ -87,7 +80,7 @@ namespace EclipseCheck
     public class AcPattern
     {
         public string Text;
-        public string Category; // "CRITICAL", "BEHAVIOR", "API", "OBF"
+        public string Category; // CRITICAL, BEHAVIOR, API, OBF
         public bool WordBoundary;
         public AcPattern(string text, string cat, bool wb)
         {
@@ -353,6 +346,17 @@ namespace EclipseCheck
             catch { return false; }
         }
 
+        // Чистые C# async-обёртки (исправляет ошибку "no Runspace available" в PowerShell 5.1)
+        public static Task<HashItem[]> StartHashTask(string[] paths, int maxThreads, ProgressState state)
+        {
+            return Task.Run(delegate() { return ComputeHashesParallel(paths, maxThreads, state); });
+        }
+
+        public static Task<JarScanResult[]> StartScanTask(string[] paths, AhoCorasick ac, int maxThreads, ProgressState state)
+        {
+            return Task.Run(delegate() { return ScanJarsParallel(paths, ac, maxThreads, state); });
+        }
+
         public static HashItem[] ComputeHashesParallel(string[] paths, int maxThreads, ProgressState state)
         {
             HashItem[] res = new HashItem[paths.Length];
@@ -468,7 +472,6 @@ namespace EclipseCheck
                         ref storedNestedEntries, ref budgetUsed, ref behaviors, ref sunSquat);
                 }
 
-                // Проверка скрытых записей PK\x03\x04 за пределами каталога ZIP
                 int physical = CountLocalHeaders(path);
                 if (physical >= (rootEntries + storedNestedEntries + 2))
                 {
@@ -498,7 +501,6 @@ namespace EclipseCheck
                 }
             }
 
-            // Поведенческие комбинации
             bool execBit = (behaviors & 1) != 0;
             bool procBit = (behaviors & 2) != 0;
             bool netDlBit = (behaviors & 4) != 0;
@@ -536,7 +538,6 @@ namespace EclipseCheck
                 else if (pat.Category == "OBF") r.ObfHits.Add("Обфускатор: " + line);
                 else r.ApiHits.Add(line);
             }
-
             return r;
         }
 
@@ -606,14 +607,9 @@ namespace EclipseCheck
                 bool isClassExt = full.EndsWith(".class", StringComparison.OrdinalIgnoreCase);
                 bool isText = IsTextExt(full);
 
-                if (len > MaxEntryBytes)
-                {
-                    r.NestedExceeded = true;
-                    continue;
-                }
+                if (len > MaxEntryBytes) { r.NestedExceeded = true; continue; }
                 if (!isClassExt && !isText && len > MaxBlobProbe && !full.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) && !full.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                 {
-                    // Большие бинарные ресурсы пропускаем (но проверяем magic bytes ниже)
                     try
                     {
                         using (Stream s = e.Open())
@@ -631,7 +627,6 @@ namespace EclipseCheck
                     continue;
                 }
 
-                // Одно чтение записи в память
                 byte[] data;
                 try
                 {
@@ -659,11 +654,7 @@ namespace EclipseCheck
 
                 if (isZip)
                 {
-                    if (depth >= MaxDepth || budgetUsed + data.Length > MaxNestedBudget)
-                    {
-                        r.NestedExceeded = true;
-                        continue;
-                    }
+                    if (depth >= MaxDepth || budgetUsed + data.Length > MaxNestedBudget) { r.NestedExceeded = true; continue; }
                     budgetUsed += data.Length;
                     if (depth == 0) topNestedArchives.Add(full);
                     try
@@ -1027,12 +1018,10 @@ if (-not ('EclipseCheck.Scanner' -as [type])) {
     }
 }
 
-# ---------------------------------------------------------------------------
-# 3. ПРАВИЛА И БАЗА СИГНАТУР ASTRUMMC / ECLIPSE (+ внешний signatures.json)
-# ---------------------------------------------------------------------------
-$AutoTrustDownloads = 100000  # С Modrinth SHA-1 + SHA-512 (но правила AstrumMC 3.2/3.3 проверяются ВСЕГДА!)
+$AutoTrustDownloads = 100000
 $ChanceThreshold    = 2000
 
+# Резервная встроенная база (используется, если нет интернета или локального signatures.json)
 $BaseClients32 = @(
     'akrien','ambientclient','amoral','ares','aristois','astera','astralisbeta','avalon','bleachhack',
     'catlavan','gatlavan','catlean','catleanclient','celestial','calestial','celka','nurik','cortex',
@@ -1054,8 +1043,11 @@ $BaseClients32 = @(
     'clickcrystals','thunderhack','rusherhack','ghostclient','dauntiblyat','rename_me_please','skeetalpha'
 )
 
+# Слова, которые проверяем по имени файла/modId/slug, но НЕ гоняем как сырые CRITICAL-строки внутри .class
+$InsideJarSkip = @('impact','damage','energy','essence','cortex','avalon','excellent','dreamcore','lambda','leet','ares','rockstar')
+
 $BaseModsStorageBan33 = @(
-    'freecam','autototem','baritone','fabritone','cheststealer','autoattack','autoaim','spawner-locator',
+    'esp','freecam','autototem','baritone','fabritone','cheststealer','autoattack','autoaim','spawner-locator',
     'spawnerlocator','chestesp','chestlocator','bvbnojumpkd','bvautoattack','bvantishield','grassbypass',
     'grass-bypass','autocart','replantingcrops','replant','armorhotswap','slippery','quickturn',
     'bvcrystalhelper','bvmace','bvmacekithelper','bvwhoisthis','bvwd','bvanchorhelper','bvcarthelper',
@@ -1074,7 +1066,7 @@ $BaseModsUseOnlyBan33 = @(
     'fevervisuals','luminarvisuals','ascart','onyxvisuals','vurstvisuals','siriusvisuals','warpvisuals',
     'mytheriavisuals','adaptivevisuals','plintusvisuals','distanthorizons','distant-horizons',
     'chunkanimator','chunksfadein','chunks-fade-in','anomatweaks','anoma-tweaks','journeymap',
-    'xaeros-minimap','xaerominimap','xaeros-world-map','xaeroworldmap','voxelmap','labymod3','pojavlauncher'
+    'xaeros-minimap','xaerominimap','xaeros-world-map','xaeroworldmap','voxelmap','labymod3','pojavlauncher','fcl'
 )
 
 $AllowedExceptions = @('bobby','labymod4','labymod-4','lunarclient','autoclicker','auto-clicker')
@@ -1090,7 +1082,7 @@ $BaseCriticalSigs = @(
     'meteordevelopment','net/ccbluex','com/alan/clients','wtf/moonlight','me/zeroeightsix/kami',
     'doomsdayclient','prestigeclient.vip','vape.gg','dqrkis.xyz','api.novaclient.lol',
     'org/chainlibs/module/impl/modules','phantom-refmap.json','LicenseCheckMixin',
-    'AutoSwap','AutoCart','BVCrystalHelper','BVMace','BVNoMiss','BVSpear','SpearCore','ShinyVisuals',
+    'AutoCart','BVCrystalHelper','BVMace','BVNoMiss','BVSpear','SpearCore','ShinyVisuals',
     'AntiInvis','ZeroVisuals','RivalVisual','ChestESP','PlayerESP','ItemESP','BlockESP','StorageESP'
 )
 
@@ -1102,11 +1094,8 @@ $BaseBehaviorSigs = @(
 )
 
 $BaseApiSigs = @(
-    # 1.20 - 1.21.11 (Intermediary) - только как ориентир INFO, не автобан!
     'method_5857','method_5762','class_1297','class_238','class_239','class_3966','class_1799','class_310','class_636','class_746',
-    # 26.1 - 26.4+ (Mojang без обфускации) - только ориентир INFO!
     'setBoundingBox','setDeltaMovement','MultiPlayerGameMode','LocalPlayer','EntityHitResult','startAttack','isDestroying',
-    # Эвристика
     'setBlockBreakingCooldown','blockBreakingCooldown','setItemUseCooldown','invokeDoAttack','invokeDoItemUse'
 )
 
@@ -1117,7 +1106,7 @@ $BaseObfSigs = @(
 )
 
 function Load-ExternalSignatures {
-    $scriptDir = Split-Path -Parent $PSCommandPath
+    $scriptDir = if ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { $null }
     $localFile = if ($scriptDir) { Join-Path $scriptDir 'signatures.json' } else { $null }
     $json = $null
     if ($localFile -and (Test-Path -LiteralPath $localFile -PathType Leaf)) {
@@ -1129,21 +1118,23 @@ function Load-ExternalSignatures {
         }
     } elseif (-not [string]::IsNullOrWhiteSpace($RemoteSignaturesUrl)) {
         try {
-            # Строго пассивные данные JSON, НИКАКОГО Invoke-Expression!
             $json = Invoke-RestMethod -Uri $RemoteSignaturesUrl -Method Get -TimeoutSec 8 -UseBasicParsing -ErrorAction Stop
             if ($json -is [string]) { $json = $json | ConvertFrom-Json }
-            Write-Host "  [База] Загружен внешний signatures.json" -ForegroundColor DarkGray
+            $upd = if ($json.updated) { " ($($json.updated))" } else { "" }
+            Write-Host "  [База] Загружен signatures.json с GitHub$upd" -ForegroundColor DarkGray
         } catch {
-            Write-Host "  [База] Внешняя база недоступна - используется встроенная база" -ForegroundColor DarkYellow
+            Write-Host "  [База] GitHub недоступен - используется встроенная база" -ForegroundColor DarkYellow
         }
     }
     if ($json) {
-        if ($json.banned_clients_3_2)     { $script:BaseClients32        = @($script:BaseClients32 + @($json.banned_clients_3_2) | Select-Object -Unique) }
-        if ($json.banned_mods_storage_3_3){ $script:BaseModsStorageBan33 = @($script:BaseModsStorageBan33 + @($json.banned_mods_storage_3_3) | Select-Object -Unique) }
-        if ($json.banned_mods_use_only_3_3){ $script:BaseModsUseOnlyBan33= @($script:BaseModsUseOnlyBan33 + @($json.banned_mods_use_only_3_3) | Select-Object -Unique) }
-        if ($json.critical_sigs)          { $script:BaseCriticalSigs     = @($script:BaseCriticalSigs + @($json.critical_sigs) | Select-Object -Unique) }
-        if ($json.behavior_sigs)          { $script:BaseBehaviorSigs     = @($script:BaseBehaviorSigs + @($json.behavior_sigs) | Select-Object -Unique) }
-        if ($json.obfuscator_sigs)        { $script:BaseObfSigs          = @($script:BaseObfSigs + @($json.obfuscator_sigs) | Select-Object -Unique) }
+        if ($json.banned_clients_3_2)      { $script:BaseClients32        = @($script:BaseClients32 + @($json.banned_clients_3_2) | Select-Object -Unique) }
+        if ($json.banned_mods_storage_3_3) { $script:BaseModsStorageBan33 = @($script:BaseModsStorageBan33 + @($json.banned_mods_storage_3_3) | Select-Object -Unique) }
+        if ($json.banned_mods_use_only_3_3){ $script:BaseModsUseOnlyBan33 = @($script:BaseModsUseOnlyBan33 + @($json.banned_mods_use_only_3_3) | Select-Object -Unique) }
+        if ($json.allowed_exceptions)      { $script:AllowedExceptions    = @($script:AllowedExceptions + @($json.allowed_exceptions) | Select-Object -Unique) }
+        if ($json.critical_sigs)           { $script:BaseCriticalSigs     = @($script:BaseCriticalSigs + @($json.critical_sigs) | Select-Object -Unique) }
+        if ($json.behavior_sigs)           { $script:BaseBehaviorSigs     = @($script:BaseBehaviorSigs + @($json.behavior_sigs) | Select-Object -Unique) }
+        if ($json.obfuscator_sigs)         { $script:BaseObfSigs          = @($script:BaseObfSigs + @($json.obfuscator_sigs) | Select-Object -Unique) }
+        if ($json.api_sigs)                { $script:BaseApiSigs          = @($script:BaseApiSigs + @($json.api_sigs) | Select-Object -Unique) }
     }
 }
 
@@ -1151,25 +1142,31 @@ function Build-Automaton {
     $pats = New-Object 'System.Collections.Generic.List[EclipseCheck.AcPattern]'
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $add = {
-        param([string[]]$List, [string]$Cat, [bool]$Wb)
+        param([string[]]$List, [string]$Cat, [bool]$Wb, [bool]$FilterNoisy)
         foreach ($s in $List) {
-            if ([string]::IsNullOrWhiteSpace($s) -or $s.Length -lt 4) { continue }
+            if ([string]::IsNullOrWhiteSpace($s)) { continue }
+            $low = $s.ToLowerInvariant()
+            if ($FilterNoisy -and ($s.Length -lt 6 -or $script:InsideJarSkip -contains $low)) { continue }
+            if (-not $FilterNoisy -and $s.Length -lt 4) { continue }
             if ($seen.Add("$Cat|$s")) {
                 $pats.Add((New-Object EclipseCheck.AcPattern($s, $Cat, $Wb)))
             }
         }
     }
-    & $add $script:BaseCriticalSigs 'CRITICAL' $true
-    & $add $script:BaseClients32    'CRITICAL' $true
-    & $add $script:BaseBehaviorSigs 'BEHAVIOR' $false
-    & $add $script:BaseObfSigs      'OBF'      $false
-    & $add $script:BaseApiSigs      'API'      $true
+    & $add $script:BaseCriticalSigs 'CRITICAL' $true $false
+    & $add $script:BaseClients32    'CRITICAL' $true $true
+    & $add $script:BaseBehaviorSigs 'BEHAVIOR' $false $false
+    & $add $script:BaseObfSigs      'OBF'      $false $false
+    & $add $script:BaseApiSigs      'API'      $true $false
     return (New-Object EclipseCheck.AhoCorasick -ArgumentList (,[EclipseCheck.AcPattern[]]$pats.ToArray()))
 }
 
 function Get-AstrumRuleHit {
     param([string]$FilePath, [string]$Slug, [string]$ModName, [string[]]$ModIds)
     $leaf = [System.IO.Path]::GetFileNameWithoutExtension($FilePath).ToLowerInvariant()
+    $leafFlat = ($leaf -replace '[^a-z0-9]', '')
+    $leafWords = @($leaf -split '[^a-z0-9]+' | Where-Object { $_ })
+
     $tokens = New-Object 'System.Collections.Generic.List[string]'
     foreach ($v in @($Slug, $ModName, $leaf) + @($ModIds)) {
         if ($v) { $tokens.Add((($v.ToLowerInvariant()) -replace '[^a-z0-9]', '')) }
@@ -1183,38 +1180,37 @@ function Get-AstrumRuleHit {
 
     foreach ($k in $script:BaseClients32) {
         $kf = $k -replace '[^a-z0-9]', ''
-        if ($kf.Length -lt 4) { continue }
-        if ($tokens -contains $kf -or ($kf.Length -ge 6 -and $pathFlat.Contains($kf))) {
+        if ($kf.Length -lt 3) { continue }
+        $hit = ($tokens -contains $kf) -or ($leafWords -contains $kf) -or ($kf.Length -ge 7 -and $script:InsideJarSkip -notcontains $kf -and ($leafFlat.Contains($kf) -or $pathFlat.Contains($kf)))
+        if ($hit) {
             if ($kf -eq 'rockstar' -and $FilePath -match '(?i)rockstar\s*(games|social|service)') { continue }
             return [PSCustomObject]@{ Rule = 'БАН 3.2'; Detail = "Чит-клиент (хранение и использование): $k" }
         }
     }
     foreach ($k in $script:BaseModsStorageBan33) {
         $kf = $k -replace '[^a-z0-9]', ''
-        if ($kf.Length -lt 4) { continue }
-        if ($tokens -contains $kf -or ($kf.Length -ge 6 -and $leaf -replace '[^a-z0-9]', '' -match [regex]::Escape($kf))) {
+        if ($kf.Length -lt 3) { continue }
+        $hit = ($tokens -contains $kf) -or ($leafWords -contains $kf) -or ($kf.Length -ge 6 -and $leafFlat.Contains($kf))
+        if ($hit) {
             return [PSCustomObject]@{ Rule = 'БАН 3.3'; Detail = "Запрещённый мод (хранение и использование): $k" }
         }
     }
     foreach ($k in $script:BaseModsUseOnlyBan33) {
         $kf = $k -replace '[^a-z0-9]', ''
-        if ($kf.Length -lt 4) { continue }
-        if ($tokens -contains $kf -or ($kf.Length -ge 7 -and $leaf -replace '[^a-z0-9]', '' -match [regex]::Escape($kf))) {
+        if ($kf.Length -lt 3) { continue }
+        $hit = ($tokens -contains $kf) -or ($leafWords -contains $kf) -or ($kf.Length -ge 7 -and $leafFlat.Contains($kf))
+        if ($hit) {
             return [PSCustomObject]@{ Rule = 'ХРАНЕНИЕ OK / ИСП. БАН 3.3'; Detail = "Уточнить использование в игре: $k" }
         }
     }
     return $null
 }
 
-# ---------------------------------------------------------------------------
-# 4. ПРОГРЕСС-БАР ВВЕРХУ ЭКРАНА (THROTTLED 150ms, НИЗКАЯ НАГРУЗКА)
-# ---------------------------------------------------------------------------
-function Invoke-WithTopProgress {
-    param([scriptblock]$Action, [EclipseCheck.ProgressState]$State, [string]$Activity)
+function Wait-TaskWithTopProgress {
+    param($Task, [EclipseCheck.ProgressState]$State, [string]$Activity)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $task = [System.Threading.Tasks.Task]::Run($Action)
     try {
-        while (-not $task.IsCompleted) {
+        while (-not $Task.IsCompleted) {
             $tot = [Math]::Max(1, $State.Total)
             $done = [Math]::Min($tot, $State.Done)
             $pct = [int][Math]::Round(100.0 * $done / $tot)
@@ -1223,15 +1219,12 @@ function Invoke-WithTopProgress {
             Write-Progress -Activity $Activity -Status $status -CurrentOperation $State.Current -PercentComplete $pct
             Start-Sleep -Milliseconds 150
         }
-        $task.GetAwaiter().GetResult()
+        return $Task.GetAwaiter().GetResult()
     } finally {
         Write-Progress -Activity $Activity -Completed
     }
 }
 
-# ---------------------------------------------------------------------------
-# 5. ПОИСК ФАЙЛОВ И ЗАПУЩЕННОГО MINECRAFT
-# ---------------------------------------------------------------------------
 function Test-TargetFile {
     param([string]$Path, [bool]$InModsDir)
     $name = [System.IO.Path]::GetFileName($Path)
@@ -1295,7 +1288,6 @@ function Collect-Jars {
 
     $up = $env:USERPROFILE
     $ap = $env:APPDATA
-    $la = $env:LOCALAPPDATA
 
     if ($Mode -eq 1) {
         foreach ($jt in $JavaTargets) {
@@ -1351,7 +1343,7 @@ function Query-ModrinthChunked {
                 }
             }
         } catch {
-            Write-Host "  [Modrinth] Недоступен (часть хэшей будет проверена полным сканом)." -ForegroundColor DarkYellow
+            Write-Host "  [Modrinth] Недоступен (файлы будут проверены полным сканом)." -ForegroundColor DarkYellow
             return $map
         }
     }
@@ -1400,7 +1392,7 @@ function Get-ZoneOrigin {
 }
 
 # ---------------------------------------------------------------------------
-# 6. ОСНОВНОЙ ЗАПУСК
+# ОСНОВНОЙ ЗАПУСК
 # ---------------------------------------------------------------------------
 Show-Intro
 Load-ExternalSignatures
@@ -1445,12 +1437,10 @@ if ($files.Count -eq 0) {
 
 Write-Host "  Найдено файлов: $($files.Count)" -ForegroundColor Green
 
-# --- ШАГ 1: Параллельный расчёт хэшей ---
+# --- ШАГ 1: Параллельный расчёт хэшей в чистом C# Task ---
 $pState = New-Object EclipseCheck.ProgressState
-$hashAction = {
-    [EclipseCheck.Scanner]::ComputeHashesParallel($files, $MaxThreads, $pState)
-}
-$hashes = @(Invoke-WithTopProgress -Action $hashAction -State $pState -Activity "ECLIPSE Mod Check - Шаг 1/3: Хэши")
+$hashTask = [EclipseCheck.Scanner]::StartHashTask([string[]]$files, $MaxThreads, $pState)
+$hashes = @(Wait-TaskWithTopProgress -Task $hashTask -State $pState -Activity "ECLIPSE Mod Check - Шаг 1/3: Хэши")
 
 # --- ШАГ 2: Пакетный запрос Modrinth ---
 Write-Progress -Activity "ECLIPSE Mod Check - Шаг 2/3: Modrinth" -Status "Запрос SHA-1 к api.modrinth.com..." -PercentComplete 50
@@ -1458,7 +1448,6 @@ $sha1s = @($hashes | Where-Object { $_.Sha1 } | ForEach-Object { $_.Sha1 } | Sel
 $mrMap = Query-ModrinthChunked -Sha1List $sha1s
 Write-Progress -Activity "ECLIPSE Mod Check - Шаг 2/3: Modrinth" -Completed
 
-# Разделяем: кого проверять глубоко, кого можно пропустить (Modrinth SHA-512 verified >=100k, кроме blacklist!)
 $hashByPath = @{}
 $toScan = New-Object 'System.Collections.Generic.List[string]'
 $verified = New-Object 'System.Collections.Generic.List[object]'
@@ -1497,16 +1486,14 @@ foreach ($h in $hashes) {
     }
 }
 
-# --- ШАГ 3: Однопроходный Aho-Corasick скан ---
+# --- ШАГ 3: Однопроходный Aho-Corasick скан в чистом C# Task ---
 $ac = Build-Automaton
 $scanArr = [string[]]$toScan.ToArray()
 $scanRes = @()
 if ($scanArr.Count -gt 0) {
     $sState = New-Object EclipseCheck.ProgressState
-    $scanAction = {
-        [EclipseCheck.Scanner]::ScanJarsParallel($scanArr, $ac, $MaxThreads, $sState)
-    }
-    $scanRes = @(Invoke-WithTopProgress -Action $scanAction -State $sState -Activity "ECLIPSE Mod Check - Шаг 3/3: Сканирование ($($scanArr.Count) JAR)")
+    $scanTask = [EclipseCheck.Scanner]::StartScanTask($scanArr, $ac, $MaxThreads, $sState)
+    $scanRes = @(Wait-TaskWithTopProgress -Task $scanTask -State $sState -Activity "ECLIPSE Mod Check - Шаг 3/3: Сканирование ($($scanArr.Count) JAR)")
 }
 
 $critical = New-Object 'System.Collections.Generic.List[object]'
@@ -1530,7 +1517,6 @@ foreach ($r in $scanRes) {
         continue
     }
 
-    # Доп. сверка по внутренним modId (ловит переименованный JAR!)
     if ($r.ModIds.Count -gt 0 -and -not ($ruleHits | Where-Object { $_.Path -eq $r.Path })) {
         $rh2 = Get-AstrumRuleHit -FilePath $r.Path -Slug '' -ModName '' -ModIds $r.ModIds.ToArray()
         if ($rh2) {
@@ -1545,7 +1531,7 @@ foreach ($r in $scanRes) {
     if ($r.ApiHits.Count -gt 0) { $apiInfo.Add($r) }
 }
 
-# --- ОПЦИОНАЛЬНО: JVM-аргументы и хэндлы javaw.exe ---
+# --- ОПЦИОНАЛЬНО: JVM-флаги и хэндлы javaw.exe ---
 $jvmFindings = New-Object 'System.Collections.Generic.List[string]'
 $handleJars  = New-Object 'System.Collections.Generic.List[string]'
 if ($javaTargets.Count -gt 0) {
@@ -1578,9 +1564,7 @@ if ($javaTargets.Count -gt 0) {
     }
 }
 
-# ---------------------------------------------------------------------------
-# 7. ОТЧЁТ НА ЭКРАНЕ И В ФАЙЛ C:\SS\EclipseCheck_<дата>.txt
-# ---------------------------------------------------------------------------
+# --- ОТЧЁТ ---
 $rep = New-Object 'System.Collections.Generic.List[string]'
 function Out-Line {
     param([string]$Text, [ConsoleColor]$Color = 'Gray')
