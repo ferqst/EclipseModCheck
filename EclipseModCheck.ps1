@@ -1,8 +1,20 @@
 #Requires -Version 5.1
 <#
   EclipseModCheck.ps1 - Однопроходный анализатор модов и JAR для клана ECLIPSE (AstrumMC)
-  Версия: v4.3 (31.12.2026) | Платформа: Windows 10/11 (PowerShell 5.1+ 64-bit)
+  Версия: v4.4 (31.12.2026) | Платформа: Windows 10/11 (PowerShell 5.1+ 64-bit)
   Сохранять строго в UTF-8 с BOM (239 187 191).
+  v4.4: устранены новые ложные срабатывания: Java-агент (Premain-Class/Agent-Class) в моде/плагине
+  без других риск-признаков даёт только мягкую заметку; штатные вложенные JAR Spring Boot
+  (BOOT-INF/lib/) и WAR (WEB-INF/lib/) не считаются дроппером; нативные Java-библиотеки
+  (JavaFX и подобные, много классов + нативные библиотеки) не считаются оболочкой;
+  сигнатура NoJumpDelay чувствительна к регистру и не ловит ванильное поле noJumpDelay.
+  v4.4.1: ложные срабатывания доведены до минимума по первопричинам: script-only сигнатуры
+  (downloadstring и т.п.) в .class - это имена методов затенённых Java-библиотек, а не
+  PowerShell-дроппер; кросс-модовые ссылки на чит-модуль в config/integration-классах крупных
+  посторонних модов (Freecam в voicechat) - мягкий признак; серверные plugin-bundle (несколько
+  вложенных plugin-JAR) не получают 9/10 от Attach/обфускации затенённых библиотек; добавлен
+  общий токен minimap (любые минимапы); полностью удалён мобильный блок (pojav/fcl) - проверка
+  не выполняется на Android. Регресс: tests/ (232 проверки).
   v4.3: возвращён/усилен детект читов (autoaim, autototem, freecam, meteorclient, baritone,
   item-scroller, client-sort, mouse-tweaks, cleancut, Delta/Valhalla/Walhalla и новые модули);
   ложные срабатывания устранены по первопричинам: не-MC внешние ZIP (ПО, игры, исходники, JDK,
@@ -26,7 +38,7 @@ try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::
 function Show-Intro {
     try { Clear-Host } catch { }
     Write-Host "========================================================================" -ForegroundColor White
-    Write-Host "  ECLIPSE Mod Check v4.3  |  AstrumMC (1.20 - 1.21.11+ / 26.1 - 26.4+)  |  31.12.2026" -ForegroundColor White
+    Write-Host "  ECLIPSE Mod Check v4.4  |  AstrumMC (1.20 - 1.21.11+ / 26.1 - 26.4+)  |  31.12.2026" -ForegroundColor White
     Write-Host "========================================================================" -ForegroundColor White
     Write-Host ""
     Write-Host "  ЧТО ДЕЛАЕТ СКРИПТ ПООЧЕРЕДНО:" -ForegroundColor Cyan
@@ -107,7 +119,12 @@ namespace EclipseCheck
     public class ProgressState { public int Total; public int Done; public int ScannedDirs; public int FoundFiles; public int DeniedDirs; public volatile string Phase = ""; public volatile string Current = ""; }
     public class HashItem { public string Path; public string Sha1; public string Sha256; public string Sha512; public long Size; public bool IsLibPath; public string Error; }
     public class CollectResult { public List<string> Files = new List<string>(); public List<string> Oversized = new List<string>(); public List<string> CloudSkipped = new List<string>(); public int DeniedDirs; public int ScannedDirs; }
-    public class AcPattern { public string Text; public string Category; public bool WordBoundary; public bool SoftBehavior; public bool TextOk; public AcPattern(string t, string c, bool wb, bool soft, bool textOk) { Text = t; Category = c; WordBoundary = wb; SoftBehavior = soft; TextOk = textOk; } }
+    public class AcPattern
+    {
+        public string Text; public string Category; public bool WordBoundary; public bool SoftBehavior; public bool TextOk; public bool CaseSensitive; public bool IsClientName;
+        public AcPattern(string t, string c, bool wb, bool soft, bool textOk) : this(t, c, wb, soft, textOk, false) { }
+        public AcPattern(string t, string c, bool wb, bool soft, bool textOk, bool cs) { Text = t; Category = c; WordBoundary = wb; SoftBehavior = soft; TextOk = textOk; CaseSensitive = cs; }
+    }
 
     internal class AcNode
     {
@@ -126,6 +143,7 @@ namespace EclipseCheck
         private readonly int[] patLens;
         private readonly bool[] patWb;
         private readonly bool[] patTextOk;
+        private readonly bool[] patCase;
         public readonly AcPattern[] Patterns;
 
         public AhoCorasick(AcPattern[] patterns)
@@ -134,6 +152,7 @@ namespace EclipseCheck
             patLens = new int[Patterns.Length];
             patWb = new bool[Patterns.Length];
             patTextOk = new bool[Patterns.Length];
+            patCase = new bool[Patterns.Length];
             nodes.Add(new AcNode());
             for (int i = 0; i < Patterns.Length; i++)
             {
@@ -143,6 +162,7 @@ namespace EclipseCheck
                 patLens[i] = p.Length;
                 patWb[i] = Patterns[i].WordBoundary;
                 patTextOk[i] = Patterns[i].TextOk;
+                patCase[i] = Patterns[i].CaseSensitive;
                 int cur = 0;
                 for (int j = 0; j < p.Length; j++)
                 {
@@ -196,9 +216,10 @@ namespace EclipseCheck
                     // textMode: паттерны с TextOk=false (CRITICAL-имена) в текстовых ресурсах не ищем -
                     // иначе "expensive"/"Freecam" ловятся в lang/*.json как обычные английские слова
                     if (textMode && !patTextOk[id]) continue;
+                    int start = i - patLens[id] + 1;
+                    if (patCase[id] && (start < 0 || string.Compare(text, start, Patterns[id].Text, 0, patLens[id], StringComparison.Ordinal) != 0)) continue;
                     if (patWb[id])
                     {
-                        int start = i - patLens[id] + 1;
                         if (start > 0 && IsAsciiLetter(text[start - 1])) continue;
                         if (i + 1 < len && IsAsciiLetter(text[i + 1])) continue;
                     }
@@ -474,6 +495,7 @@ namespace EclipseCheck
         public int TotalClasses; public int OuterClasses; public int ObfPathClasses; public int SingleOrTwoLetter;
         public int NonAsciiClasses; public int NumericClasses; public int FullwidthClasses; public int JpClasses;
         public int FwStrings; public int MalformedClasses; public bool NestedExceeded; public bool HasPremainAgent;
+        public int NestedPluginJars; public bool IsPluginBundle;
     }
 
     public static class Scanner
@@ -705,14 +727,9 @@ namespace EclipseCheck
             bool foreignSoftZip = r.IsOuterZip && !r.HasMcContent;
             bool codeBearing = !foreignSoftZip && !r.IsResourcePack;
 
-            // Чистая библиотека: структурные эвристики (sun-squat, shell, вложенные) здесь не сигналят -
-            // содержимое всё равно просканировано полностью; гейт снимает массу FP на JDK/LWJGL/JavaFX.
-            bool pureLibStruct = r.IsLibPath && !r.HasModManifest && !r.HasPluginManifest;
             if (dupes.Count > 0) { r.IntegrityFlags.Add("Дубликаты путей внутри ZIP (" + dupes.Count + ")"); if (codeBearing) r.HasHighRiskBehavior = true; }
             if (r.MalformedClasses > 0) { r.IntegrityFlags.Add("Битые .class файлы (" + r.MalformedClasses + " шт.)"); if (codeBearing) r.HasHighRiskBehavior = true; }
             if (r.NestedExceeded) r.IntegrityFlags.Add("Превышен лимит вложенных архивов / размера");
-            if (r.HasPremainAgent && (r.HasModManifest || r.HasPluginManifest))
-            { r.BehaviorHits.Add("Агент (Premain-Class/Agent-Class) внутри мода/плагина"); r.HasHighRiskBehavior = true; }
             // .dll/.so/.dylib - нормальные нативные библиотеки (voicechat, JNA, quickjs и т.п.):
             // "встроенным исполняемым файлом" считаем только exe/скрипты. gradlew.bat в gradle-проекте - норма.
             // В обычных ZIP-архивах exe на верхнем уровне - норма (дистрибутивы ПО, start.bat серверпаков);
@@ -728,6 +745,14 @@ namespace EclipseCheck
                 if (r.IsOuterZip && !xl.Contains(".jar!/")) { zipExeCnt++; continue; }
                 hardExe.Add(xp);
             }
+            // Чистая библиотека: структурные эвристики (sun-squat, shell, вложенные) здесь не сигналят -
+            // содержимое всё равно просканировано полностью; гейт снимает массу FP на JDK/LWJGL/JavaFX.
+            // Платформенная нативная библиотека (JavaFX: десятки DLL + сотни классов + штатный
+            // вложенный javafx-swt.jar) также не оболочка; порог не даёт прикрыть мини-дроппер с 1 DLL.
+            bool pureLibStruct = (r.IsLibPath || (r.IsNativeLib && r.OuterClasses >= 20 && nativeBinCnt >= 3))
+                && !r.HasModManifest && !r.HasPluginManifest;
+            // Серверный bundle: внешний ZIP с несколькими вложенными plugin-JAR (plugins_clean/proposed и т.п.)
+            r.IsPluginBundle = r.IsOuterZip && r.NestedPluginJars >= 2;
             if (hardExe.Count > 0) { r.BehaviorHits.Add("Встроенный исполняемый файл: " + FirstN(hardExe, 3)); r.HasHighRiskBehavior = true; }
             else if (zipExeCnt > 0) r.SoftBehaviorHits.Add("Исполняемые файлы в архиве: " + zipExeCnt + " шт." + (nativeBinCnt > 0 ? " (+" + nativeBinCnt + " нативных библиотек)" : ""));
             else if (nativeBinCnt > 0) r.SoftBehaviorHits.Add("Встроенные нативные библиотеки: " + nativeBinCnt + " шт.");
@@ -803,15 +828,40 @@ namespace EclipseCheck
                 // и чистый standalone plugin-JAR вне mods/. Критические имена модулей там - античит/фича, не бан.
                 bool onlyPluginCtx = true;
                 bool anyClassLoc = false;
+                bool anyScriptLoc = false;
                 foreach (string lc in kv.Value)
                 {
                     if (!IsPluginLocation(lc, pluginJarPrefixes, prePurePlugin && !inMods)) onlyPluginCtx = false;
                     if (lc.EndsWith(".class", StringComparison.OrdinalIgnoreCase)) anyClassLoc = true;
+                    if (IsScriptFileLoc(lc)) anyScriptLoc = true;
                 }
+                // Bundle серверных плагинов (несколько вложенных plugin-JAR) - целиком плагинный контекст.
+                bool pluginCtx = onlyPluginCtx || r.IsPluginBundle;
+                bool compatRef = pat.Category == "CRITICAL" && IsCompatReference(pat.Text, kv.Value);
+                // Голое имя модуля без собственного класса-реализации во всех локациях, причём каждый
+                // класс-владелец - крупный посторонний мод (>=60 классов): это кросс-модовая ссылка
+                // (интеграция/конфиг), а не сам чит. Клиентские имена (meteorclient и т.п.) не смягчаем.
+                bool largeRefOnly = false;
+                if (pat.Category == "CRITICAL" && !pat.IsClientName && !compatRef
+                    && pat.Text.IndexOf('/') < 0 && pat.Text.IndexOf('.') < 0 && pat.Text.Length >= 4
+                    && !IsModuleImplementation(pat.Text, kv.Value))
+                {
+                    bool allLarge = kv.Value.Count > 0;
+                    foreach (string lc in kv.Value)
+                    {
+                        if (OwnerClassCount(lc, nestedClassCount, r.OuterClasses) < 60) { allLarge = false; break; }
+                    }
+                    largeRefOnly = allLarge;
+                }
+                // Скриптовая LOLBIN-сигнатура, найденная только в байткоде - это имя метода/константа
+                // затенённой Java-библиотеки, а не PowerShell-дроппер.
+                bool scriptOnlyInClass = pat.Category == "BEHAVIOR"
+                    && ScriptOnlySigs.Contains(pat.Text) && anyClassLoc && !anyScriptLoc;
                 if (pat.Category == "CRITICAL")
                 {
                     if (scannerDb) { }
-                    else if (onlyPluginCtx) r.SoftBehaviorHits.Add("Имя чит-модуля в плагине/серверпаке (античит/фича): " + line);
+                    else if (pluginCtx) r.SoftBehaviorHits.Add("Имя чит-модуля в плагине/серверпаке (античит/фича): " + line);
+                    else if (compatRef || largeRefOnly) r.SoftBehaviorHits.Add("Совместимость/интеграция другого мода упоминает чит-модуль: " + line);
                     else if (foreignSoftZip && !anyClassLoc) r.SoftBehaviorHits.Add("Текстовое совпадение в постороннем архиве: " + line);
                     else r.CriticalHits.Add(line);
                 }
@@ -819,15 +869,17 @@ namespace EclipseCheck
                 {
                     // Вебхук в конфиге (webhooks.yml и т.п.) - интеграция плагина, а не код эксфильтрации;
                     // вебхук, вшитый в .class - признак отправки данных из кода (кроме серверных плагинов
-                    // с уведомлениями - у античитов это DiscordManager для алертов).
+                    // и plugin-bundle с уведомлениями - у античитов это DiscordManager для алертов).
                     bool webhookSig = pat.Text.IndexOf("api/webhooks", StringComparison.Ordinal) >= 0
                         || pat.Text.IndexOf("telegram.org/bot", StringComparison.Ordinal) >= 0
                         || pat.Text.IndexOf("slack.com/services", StringComparison.Ordinal) >= 0;
                     bool inCode = anyClassLoc;
-                    if (pat.SoftBehavior || onlyScannerDb || (webhookSig && onlyPluginCtx) || (webhookSig && !inCode) || (foreignSoftZip && !inCode))
+                    bool webhookSoft = webhookSig && (!inCode || pluginCtx);
+                    if (pat.SoftBehavior || onlyScannerDb || webhookSoft || scriptOnlyInClass || (foreignSoftZip && !inCode))
                     {
-                        string prefix = (webhookSig && onlyPluginCtx) ? "Вебхук в плагине (уведомления): "
+                        string prefix = (webhookSig && pluginCtx) ? "Вебхук в плагине (уведомления): "
                             : (webhookSig && !inCode && !onlyScannerDb && !foreignSoftZip) ? "Вебхук в конфигурации: "
+                            : scriptOnlyInClass ? "Сигнатура скрипта в байткоде (имя метода/константа): "
                             : (foreignSoftZip && !inCode && !pat.SoftBehavior && !onlyScannerDb) ? "Текстовое совпадение в постороннем архиве: " : "";
                         r.SoftBehaviorHits.Add(prefix + line);
                     }
@@ -839,6 +891,18 @@ namespace EclipseCheck
                     else r.ObfHits.Add("Обфускатор: " + line);
                 }
                 else r.ApiHits.Add(line);
+            }
+            // Java-агент (Premain-Class/Agent-Class) в моде/плагине: у библиотек вроде kotlinx-coroutines
+            // это штатный MANIFEST.MF безвредной зависимости. Жёстко - только при других риск-признаках
+            // (обфускация, критические сигнатуры, опасное поведение); иначе мягкая заметка.
+            if (r.HasPremainAgent && (r.HasModManifest || r.HasPluginManifest))
+            {
+                if (r.ObfHits.Count > 0 || r.CriticalHits.Count > 0 || r.HasHighRiskBehavior)
+                {
+                    r.BehaviorHits.Add("Агент (Premain-Class/Agent-Class) внутри мода/плагина");
+                    r.HasHighRiskBehavior = true;
+                }
+                else r.SoftBehaviorHits.Add("Premain-Class/Agent-Class в моде/плагине (Java-агент, без других риск-признаков)");
             }
             if (r.ModIds.Count > 0 && (r.CriticalHits.Count > 0 || r.HasHighRiskBehavior))
             {
@@ -987,16 +1051,18 @@ namespace EclipseCheck
                         {
                             long clen = -1; try { clen = e.CompressedLength; } catch { }
                             if (clen == len) storedNestedEntries += inner.Entries.Count;
-                            bool innerPlugin = false, innerMod = false;
+                            bool innerPlugin = false;
                             foreach (ZipArchiveEntry ie in inner.Entries)
                             {
                                 string il = ie.FullName.Replace('\\', '/').ToLowerInvariant();
                                 if (il.EndsWith("/") || il.IndexOf('/') >= 0) continue;
                                 if (il == "plugin.yml" || il == "paper-plugin.yml" || il == "bungee.yml" || il == "velocity-plugin.json") innerPlugin = true;
-                                if (il == "fabric.mod.json" || il == "quilt.mod.json" || il == "meta-inf/mods.toml" || il == "meta-inf/neoforge.mods.toml" || il == "mcmod.info") innerMod = true;
                             }
-                            if (innerPlugin && !innerMod)
+                            if (innerPlugin)
                             {
+                                // Любой вложенный plugin-JAR (в т.ч. гибридный вроде TAB) даёт плагинный контекст:
+                                // внутри серверной сборки имена модулей в его классах - фичи/античит, а не клиентский чит.
+                                r.NestedPluginJars++;
                                 string pfx = ep.Replace('\\', '/') + "!/";
                                 if (!pluginJarPrefixes.Contains(pfx)) pluginJarPrefixes.Add(pfx);
                             }
@@ -1187,7 +1253,102 @@ namespace EclipseCheck
             string l = (na == null ? "" : na).Replace('\\', '/').ToLowerInvariant();
             return l.StartsWith("meta-inf/jars/") || l.StartsWith("meta-inf/jarjar/")
                 || l.StartsWith("meta-inf/libraries/") || l.StartsWith("meta-inf/versions/")
+                || l.StartsWith("boot-inf/lib/") || l.StartsWith("web-inf/lib/")
                 || l.EndsWith(".isolated-jar") || l.StartsWith("dependencies/") || l.Contains("/dependencies/");
+        }
+
+        // Эти сигнатуры - идиомы Windows-скриптов/PowerShell. В .class они чаще всего
+        // имена методов/констант затенённых библиотек (jodd NetUtil.downloadString и т.п.),
+        // поэтому в байткоде считаются лишь мягким признаком; в .ps1/.bat/.cmd - жёстким.
+        private static readonly HashSet<string> ScriptOnlySigs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "invoke-webrequest", "downloadstring", "-encodedcommand", "wscript.shell", "certutil", "bitsadmin"
+        };
+
+        private static bool IsScriptFileLoc(string loc)
+        {
+            if (string.IsNullOrEmpty(loc)) return false;
+            string l = loc.Replace('\\', '/').ToLowerInvariant();
+            int bang = l.LastIndexOf("!/", StringComparison.Ordinal);
+            if (bang >= 0) l = l.Substring(bang + 2);
+            return l.EndsWith(".ps1") || l.EndsWith(".bat") || l.EndsWith(".cmd") || l.EndsWith(".vbs") || l.EndsWith(".sh") || l.EndsWith(".js");
+        }
+
+        // Упоминание имени чит-модуля в config/integration/compat-классах другого мода
+        // (например Freecam в voicechat ClientConfig/ClothConfigIntegration) - ссылка
+        // совместимости, а не собственный модуль чита. true только если ВСЕ локации -
+        // служебные пакеты и ни один файл/сегмент не является самим модулем.
+        private static bool IsCompatReference(string patText, List<string> locs)
+        {
+            if (string.IsNullOrEmpty(patText) || patText.IndexOf('/') >= 0 || patText.IndexOf('.') >= 0 || patText.Length < 4) return false;
+            if (locs == null || locs.Count == 0) return false;
+            string word = patText.ToLowerInvariant();
+            for (int i = 0; i < locs.Count; i++)
+            {
+                string loc = locs[i];
+                if (string.IsNullOrEmpty(loc)) return false;
+                string l = loc.Replace('\\', '/').ToLowerInvariant();
+                int bang = l.LastIndexOf("!/", StringComparison.Ordinal);
+                if (bang >= 0) l = l.Substring(bang + 2);
+                int slash = l.LastIndexOf('/');
+                string file = slash >= 0 ? l.Substring(slash + 1) : l;
+                string fileBase = file.EndsWith(".class", StringComparison.OrdinalIgnoreCase) ? file.Substring(0, file.Length - 6) : file;
+                if (fileBase.IndexOf(word, StringComparison.Ordinal) >= 0) return false;
+                if (l.IndexOf("/modules/", StringComparison.Ordinal) >= 0 || l.IndexOf("/module/", StringComparison.Ordinal) >= 0
+                    || l.IndexOf("/hacks/", StringComparison.Ordinal) >= 0 || l.IndexOf("/hack/", StringComparison.Ordinal) >= 0
+                    || l.IndexOf("/cheat/", StringComparison.Ordinal) >= 0 || l.IndexOf("/client/module", StringComparison.Ordinal) >= 0) return false;
+                bool safePkg = l.IndexOf("/integration/", StringComparison.Ordinal) >= 0
+                    || l.IndexOf("/integrations/", StringComparison.Ordinal) >= 0
+                    || l.IndexOf("/compat/", StringComparison.Ordinal) >= 0
+                    || l.IndexOf("/compatibility/", StringComparison.Ordinal) >= 0
+                    || l.IndexOf("/hooks/", StringComparison.Ordinal) >= 0
+                    || l.IndexOf("/hook/", StringComparison.Ordinal) >= 0
+                    || l.IndexOf("/config/", StringComparison.Ordinal) >= 0
+                    || l.IndexOf("/configs/", StringComparison.Ordinal) >= 0
+                    || l.IndexOf("/settings/", StringComparison.Ordinal) >= 0;
+                if (!safePkg) return false;
+            }
+            return true;
+        }
+
+        // Является ли хотя бы одна локация СОБСТВЕННЫМ классом модуля (FreeCam.class в hacks/,
+        // KillAura.class в modules/). Простые упоминания строки в чужих классах (конфиг,
+        // интеграция, аудиоканал) реализацией не считаются.
+        private static bool IsModuleImplementation(string patText, List<string> locs)
+        {
+            if (string.IsNullOrEmpty(patText) || patText.IndexOf('/') >= 0 || patText.IndexOf('.') >= 0 || patText.Length < 4) return false;
+            if (locs == null || locs.Count == 0) return false;
+            string word = patText.ToLowerInvariant();
+            for (int i = 0; i < locs.Count; i++)
+            {
+                string loc = locs[i];
+                if (string.IsNullOrEmpty(loc)) continue;
+                string l = loc.Replace('\\', '/').ToLowerInvariant();
+                int bang = l.LastIndexOf("!/", StringComparison.Ordinal);
+                if (bang >= 0) l = l.Substring(bang + 2);
+                int slash = l.LastIndexOf('/');
+                string file = slash >= 0 ? l.Substring(slash + 1) : l;
+                string fileBase = file.EndsWith(".class", StringComparison.OrdinalIgnoreCase) ? file.Substring(0, file.Length - 6) : file;
+                if (fileBase == word || fileBase == word + "mod" || fileBase == word + "module" || fileBase == word + "hack" || fileBase == word + "client") return true;
+                if ((l.IndexOf("/hacks/", StringComparison.Ordinal) >= 0 || l.IndexOf("/hack/", StringComparison.Ordinal) >= 0
+                    || l.IndexOf("/modules/", StringComparison.Ordinal) >= 0 || l.IndexOf("/module/", StringComparison.Ordinal) >= 0
+                    || l.IndexOf("/features/", StringComparison.Ordinal) >= 0 || l.IndexOf("/feature/", StringComparison.Ordinal) >= 0)
+                    && fileBase.IndexOf(word, StringComparison.Ordinal) >= 0) return true;
+            }
+            return false;
+        }
+
+        private static int OwnerClassCount(string loc, Dictionary<string, int> nestedClassCount, int outerClasses)
+        {
+            if (string.IsNullOrEmpty(loc)) return outerClasses;
+            int bang = loc.IndexOf("!/", StringComparison.Ordinal);
+            if (bang > 0)
+            {
+                string rootArc = loc.Substring(0, bang).Replace('\\', '/');
+                int cc;
+                if (nestedClassCount != null && nestedClassCount.TryGetValue(rootArc, out cc)) return cc;
+                return 0;
+            }
+            return outerClasses;
         }
 
         private static bool ValidateLocalHeader(Stream fs, long off, byte[] h30, byte[] nm)
@@ -1515,12 +1676,11 @@ $BaseModsUseOnlyBan33 = @(
     'seedcracker','clickpearl','goprone','cleancut','rainvisuals','kastrixvisuals','fevervisuals','luminarvisuals','ascart','onyxvisuals',
     'vurstvisuals','siriusvisuals','warpvisuals','mytheriavisuals','adaptivevisuals','plintusvisuals','distanthorizons','distant-horizons',
     'chunkanimator','chunksfadein','chunks-fade-in','anomatweaks','anoma-tweaks','journeymap','xaeros-minimap','xaerominimap',
-    'xaeros-world-map','xaeroworldmap','voxelmap','labymod3'
+    'xaeros-world-map','xaeroworldmap','voxelmap','minimap','labymod3'
 )
 $HardBannedModsFlat = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($hb in @('itemscroller','item-scroller','item_scroller')) { [void]$HardBannedModsFlat.Add(($hb.ToLowerInvariant() -replace '[^a-z0-9]','')) }
 
-$MobileEmulators = @('pojavlauncher','fcl')
 $AllowedExceptions = @(
     'bobby','labymod4','labymod-4','lunarclient','autoclicker','auto-clicker','flyvisuals','fly-visuals','pulsevisuals','pulse-visuals',
     'reallyvisuals','really-visuals','destravisuals','nevervisuals','millidaclient','millida-client','hayamavisual','hayama-visual','atmosphere'
@@ -1549,6 +1709,8 @@ $BaseBehaviorSigs = @(
     'com/sun/tools/attach','GlobalScreen','jnativehook','imgui.gl3','imgui.glfw','imgui.binding'
 )
 $SoftBehaviorSet = @('urlclassloader','sun/misc/unsafe','globalscreen','jnativehook','imgui.gl3','imgui.glfw','imgui.binding','com/sun/tools/attach')
+# Сигнатуры, чувствительные к регистру: NoJumpDelay (модуль чита) != noJumpDelay (ванильное поле LivingEntity).
+$BaseCaseSensitiveSigs = @('NoJumpDelay')
 $BaseApiSigs = @(
     'method_5857','method_5762','class_1297','class_238','class_239','class_3966','class_1799','class_310','class_636','class_746',
     'setBoundingBox','setDeltaMovement','MultiPlayerGameMode','LocalPlayer','EntityHitResult','startAttack','isDestroying',
@@ -1591,7 +1753,7 @@ function Load-ExternalSignatures {
     } elseif (-not [string]::IsNullOrWhiteSpace($RemoteSignaturesUrl)) {
         try {
             $req = [System.Net.HttpWebRequest]::Create($RemoteSignaturesUrl)
-            $req.Method = 'GET'; $req.Timeout = 8000; $req.ReadWriteTimeout = 8000; $req.UserAgent = 'ECLIPSE-ModCheck/4.3'
+            $req.Method = 'GET'; $req.Timeout = 8000; $req.ReadWriteTimeout = 8000; $req.UserAgent = 'ECLIPSE-ModCheck/4.4'
             $resp = $req.GetResponse()
             try {
                 $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
@@ -1614,12 +1776,12 @@ function Load-ExternalSignatures {
         if ($json.banned_clients_3_2 -and @($json.banned_clients_3_2).Count -gt 0)           { $script:BaseClients32        = @($json.banned_clients_3_2 | Select-Object -Unique) }
         if ($json.banned_mods_storage_3_3 -and @($json.banned_mods_storage_3_3).Count -gt 0) { $script:BaseModsStorageBan33 = @($json.banned_mods_storage_3_3 | Select-Object -Unique) }
         if ($json.banned_mods_use_only_3_3 -and @($json.banned_mods_use_only_3_3).Count -gt 0){ $script:BaseModsUseOnlyBan33 = @($json.banned_mods_use_only_3_3 | Select-Object -Unique) }
-        if ($json.mobile_emulators -and @($json.mobile_emulators).Count -gt 0)               { $script:MobileEmulators      = @($json.mobile_emulators | Select-Object -Unique) }
         if ($json.allowed_exceptions -and @($json.allowed_exceptions).Count -gt 0)           { $script:AllowedExceptions    = @($json.allowed_exceptions | Select-Object -Unique) }
         if ($json.critical_sigs -and @($json.critical_sigs).Count -gt 0)                     { $script:BaseCriticalSigs     = @($json.critical_sigs | Select-Object -Unique) }
         if ($json.behavior_sigs -and @($json.behavior_sigs).Count -gt 0)                     { $script:BaseBehaviorSigs     = @($json.behavior_sigs | Select-Object -Unique) }
         if ($json.obfuscator_sigs -and @($json.obfuscator_sigs).Count -gt 0)                 { $script:BaseObfSigs          = @($json.obfuscator_sigs | Select-Object -Unique) }
         if ($json.api_sigs -and @($json.api_sigs).Count -gt 0)                               { $script:BaseApiSigs          = @($json.api_sigs | Select-Object -Unique) }
+        if ($json.case_sensitive_sigs -and @($json.case_sensitive_sigs).Count -gt 0)         { $script:BaseCaseSensitiveSigs = @($json.case_sensitive_sigs | Select-Object -Unique) }
         foreach ($hb in @('itemscroller','item-scroller','item_scroller')) { [void]$script:HardBannedModsFlat.Add(($hb.ToLowerInvariant() -replace '[^a-z0-9]','')) }
         $upd = if ($json.updated) { " ($($json.updated))" } else { '' }
         Write-Host "  [База] Загружен $sourceLabel$upd" -ForegroundColor DarkGray
@@ -1646,7 +1808,6 @@ function Build-RuleCache {
         }
         return [PSCustomObject]@{ Exact = $exact; Sub = $sub.ToArray(); Parent = $parent; Raw = $rawMap }
     }
-    $script:MobileCache = & $mk $script:MobileEmulators 6 $false
     $script:C32Cache    = & $mk $script:BaseClients32 7 $true
     $script:M33SCache   = & $mk $script:BaseModsStorageBan33 6 $false
     $script:M33UCache   = & $mk $script:BaseModsUseOnlyBan33 7 $false
@@ -1666,7 +1827,10 @@ function Build-Automaton {
                 $soft = ($Cat -eq 'BEHAVIOR' -and $script:SoftBehaviorSet -contains $low)
                 # CRITICAL-имена не ищем в текстовых ресурсах (lang/*.json): там это обычные слова
                 $textOk = ($Cat -ne 'CRITICAL')
-                $pats.Add((New-Object EclipseCheck.AcPattern($s, $Cat, $Wb, $soft, $textOk)))
+                $cs = ($script:BaseCaseSensitiveSigs -contains $s)
+                $patObj = New-Object EclipseCheck.AcPattern($s, $Cat, $Wb, $soft, $textOk, $cs)
+                $patObj.IsClientName = [bool]$FilterNoisy
+                $pats.Add($patObj)
             }
         }
     }
@@ -1703,6 +1867,39 @@ function Find-CacheHit {
         }
     }
     return $null
+}
+
+function Get-RecycleOriginalPath {
+    # Корзина Windows: данные лежат в $R<id>.<ext> (рандомное имя), а исходный путь -
+    # в парном $I<id>.<ext> (UTF-16LE, заголовок 24/28 байт). Возвращаем исходный путь
+    # только для файлов с рандомным leaf $R..., чтобы правила видели настоящее имя мода/клиента.
+    param([string]$RealPath)
+    try {
+        $dir = [System.IO.Path]::GetDirectoryName($RealPath)
+        $leaf = [System.IO.Path]::GetFileName($RealPath)
+        if (-not $dir -or $leaf -notmatch '^\$R[A-Za-z0-9]') { return $null }
+        $iLeaf = '$I' + $leaf.Substring(2)
+        $iPath = [System.IO.Path]::Combine($dir, $iLeaf)
+        if (-not (Test-Path -LiteralPath $iPath -PathType Leaf)) { return $null }
+        $b = [System.IO.File]::ReadAllBytes($iPath)
+        if ($b.Length -lt 28) { return $null }
+        $ver = [BitConverter]::ToInt64($b, 0)
+        if ($ver -ge 2) { $s = [System.Text.Encoding]::Unicode.GetString($b, 24, $b.Length - 24) }
+        else { $len = [Math]::Min(520, $b.Length - 24); if ($len -le 0) { return $null }; $s = [System.Text.Encoding]::Unicode.GetString($b, 24, $len) }
+        $s = ($s -split "`0")[0]
+        if ($s -and $s.Length -ge 3) { return $s }
+    } catch { }
+    return $null
+}
+
+function Get-RuleSeverityRank {
+    param($RuleHit)
+    if (-not $RuleHit) { return 0 }
+    $rn = [string]$RuleHit.Rule
+    if ($rn -match '3\.2|АВТООТКАЗ') { return 3 }
+    if ($rn -match '3\.3') { return 2 }
+    if ($rn -match 'ХРАНЕНИЕ OK') { return 1 }
+    return 0
 }
 
 function Get-AstrumRuleHit {
@@ -1750,8 +1947,6 @@ function Get-AstrumRuleHit {
         return [PSCustomObject]@{ Rule = 'БАН 3.2'; Detail = 'Delta Client (точное имя)' }
     }
 
-    $m = Find-CacheHit $script:MobileCache $tokArr $leafFlat '' $FilePath $ModName $false $false
-    if ($m) { return [PSCustomObject]@{ Rule = 'АВТООТКАЗ ECLIPSE / ИСП. БАН 3.3'; Detail = "Мобильный эмулятор: $m" } }
     $c = Find-CacheHit $script:C32Cache $tokArr $leafFlat $parentFlat $FilePath $ModName $true $true
     if ($c) { return [PSCustomObject]@{ Rule = 'БАН 3.2'; Detail = "Чит-клиент (хранение и использование): $c" } }
     $s = Find-CacheHit $script:M33SCache $tokArr $leafFlat '' $FilePath $ModName $false $false
@@ -1819,11 +2014,11 @@ function Get-CheatScore {
             } elseif ($bh -match 'Агент \(Premain') {
                 $score = [Math]::Max($score, 9); $reasons.Add('Агент внутри мода/плагина')
             } elseif ($bh -match 'Attach API|com/sun/tools/attach') {
-                if ($ScanRes.ObfHits.Count -ge 1 -or $ScanRes.CriticalHits.Count -gt 0) {
-                    $score = [Math]::Max($score, 9); $reasons.Add('Attach API + другие признаки')
-                } else {
-                    $score = [Math]::Max($score, 5); $reasons.Add('Attach API (нет других признаков)')
-                }
+                # В серверных plugin-bundle Attach/агент у затенённых библиотек (javassist) - норма:
+                # не эскалируем до 9 через обфускацию, оставляем базовую оценку 5 для ручной проверки.
+                $attachHard = (-not $ScanRes.IsPluginBundle) -and ($ScanRes.ObfHits.Count -ge 1 -or $ScanRes.CriticalHits.Count -gt 0)
+                if ($attachHard) { $score = [Math]::Max($score, 9); $reasons.Add('Attach API + другие признаки') }
+                else { $score = [Math]::Max($score, 5); $reasons.Add('Attach API (нет других признаков)') }
             } elseif ($bh -notmatch 'Вебхук в (конфигурации|плагине|серверном плагине)' -and $bh -match 'Встроенный исполняемый|discord\.com/api/webhooks|discordapp\.com/api/webhooks|api\.telegram\.org/bot|hooks\.slack\.com/services|downloadstring|invoke-webrequest|-encodedcommand|wscript\.shell|certutil|bitsadmin') {
                 $score = [Math]::Max($score, 9); $reasons.Add('ПОВЕДЕНИЕ (СЕТЬ/EXE)')
             } elseif ($bh -match 'Оболочка \(Hollow shell\)|Runtime\.exec|defineClass|System\.load|Незадекларированный вложенный') {
@@ -1837,11 +2032,9 @@ function Get-CheatScore {
         if ($isCodeBearing -and -not $isPureLib) {
             foreach ($sh in $ScanRes.SoftBehaviorHits) {
                 if ($sh -match 'Attach API|com/sun/tools/attach') {
-                    if ($ScanRes.ObfHits.Count -ge 1 -or $ScanRes.CriticalHits.Count -gt 0) {
-                        $score = [Math]::Max($score, 9); $reasons.Add('Attach API + другие признаки')
-                    } else {
-                        $score = [Math]::Max($score, 5); $reasons.Add('Attach API (нет других признаков)')
-                    }
+                    $attachHard = (-not $ScanRes.IsPluginBundle) -and ($ScanRes.ObfHits.Count -ge 1 -or $ScanRes.CriticalHits.Count -gt 0)
+                    if ($attachHard) { $score = [Math]::Max($score, 9); $reasons.Add('Attach API + другие признаки') }
+                    else { $score = [Math]::Max($score, 5); $reasons.Add('Attach API (нет других признаков)') }
                 }
             }
         }
@@ -1854,7 +2047,7 @@ function Get-CheatScore {
                 $score = [Math]::Max($score, 6); $reasons.Add('Дубликаты путей в ZIP')
             }
         }
-        if (-not $isPureLib -and $isCodeBearing) {
+        if (-not $isPureLib -and $isCodeBearing -and -not $ScanRes.IsPluginBundle) {
             $hasObfSig = $false
             foreach ($oh in $ScanRes.ObfHits) { if ($oh.StartsWith('Обфускатор:')) { $hasObfSig = $true; break } }
             if ($hasObfSig) {
@@ -1984,7 +2177,7 @@ function Query-ModrinthChunked {
     param([string[]]$Sha1List)
     $map = @{}
     if (-not $Sha1List -or $Sha1List.Count -eq 0) { return $map }
-    $hdr = @{ 'User-Agent' = 'ECLIPSE-ModCheck/4.3' }; $verByHash = @{}; $failedChunks = 0
+    $hdr = @{ 'User-Agent' = 'ECLIPSE-ModCheck/4.4' }; $verByHash = @{}; $failedChunks = 0
     for ($i = 0; $i -lt $Sha1List.Count; $i += 250) {
         $end = [Math]::Min($i + 249, $Sha1List.Count - 1)
         $body = '{"hashes":[' + ((@($Sha1List[$i..$end]) | ForEach-Object { '"' + $_ + '"' }) -join ',') + '],"algorithm":"sha1"}'
@@ -2456,7 +2649,7 @@ try {
     $autoVerifiedCount = @($verified | Where-Object { $_.Downloads -ge $AutoTrustDownloads }).Count
     Write-Host ""
     Out-Line "========================================================================" White
-    Out-Line "  ИТОГ ПРОВЕРКИ ECLIPSE / AstrumMC v4.3  |  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" White
+    Out-Line "  ИТОГ ПРОВЕРКИ ECLIPSE / AstrumMC v4.4  |  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" White
     Out-Line "  Найденные теги: $topTagsSummary" Cyan
     Out-Line "========================================================================" White
     Out-Line "  Файлов: $($files.Length) | Уникальных: $($hashes.Count) | Дублей по SHA-512: $dupCount" Gray
@@ -2543,6 +2736,7 @@ try {
             if ($sr.HasPluginManifest) { $cls.Add('plugin-манифест') }
             if ($sr.HasModpackManifest) { $cls.Add('modpack-манифест') }
             if ($sr.IsServerPack) { $cls.Add('серверпак') }
+            if ($sr.IsPluginBundle) { $cls.Add('серверный plugin-bundle') }
             if ($sr.IsResourcePack) { $cls.Add('ресурспак') }
             if ($sr.HasMcContent) { $cls.Add('MC-контент') } else { $cls.Add('MC-маркеры не найдены') }
             if ($sr.IsVanillaClient) { $cls.Add('ванильный клиент') }
@@ -2591,7 +2785,7 @@ try {
     }
 
     Det-Line "========================================================================"
-    Det-Line "  ДЕТАЛЬНЫЙ ОТЧЁТ ECLIPSE / AstrumMC v4.3  |  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+    Det-Line "  ДЕТАЛЬНЫЙ ОТЧЁТ ECLIPSE / AstrumMC v4.4  |  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
     Det-Line "  Найденные теги: $topTagsSummary"
     Det-Line "  Порядок: МОД -> МОДПАК -> ПЛАГИН -> JAR/КЛИЕНТ/ЯДРО/НАТИВ/WRAPPER -> АРХИВ; внутри - по баллу, затем по пути."
     Det-Line "========================================================================"
