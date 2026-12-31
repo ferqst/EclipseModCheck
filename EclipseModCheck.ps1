@@ -14,7 +14,20 @@
   посторонних модов (Freecam в voicechat) - мягкий признак; серверные plugin-bundle (несколько
   вложенных plugin-JAR) не получают 9/10 от Attach/обфускации затенённых библиотек; добавлен
   общий токен minimap (любые минимапы); полностью удалён мобильный блок (pojav/fcl) - проверка
-  не выполняется на Android. Регресс: tests/ (232 проверки).
+  не выполняется на Android.
+  v4.4.2: ложные срабатывания на реальных отчётах (чистый ПК и ПК с читами, архивы 2024+):
+  крупные моды/библиотеки со встроенным компонентом (OptiFine+launchwrapper, Connector+
+  fabric-mixin, Lombok+bootstrap-agent, Forge-installer+shim, ReplayMod+lwjgl) не считаются
+  дроппером: порог собственных классов (>=60), inside-package и ресурсные пути assets/data;
+  мини-дроппер (1-22 класса + корневой payload.jar) и hollow-shell остаются 8/10. JRE/JDK
+  (rt/deploy/javaws/jfxrt/charsets в версионных jre*/jdk*/jvm* каталогах) - библиотечный путь,
+  без ложного com.sun squat и обфускации; словарные клиент-имена minced/voidstrike убраны из
+  контент-скана (еда/типы урона), бан по имени файла сохранён; group-id Meteor уточнён до
+  meteordevelopment/meteorclient (его библиотеки discord-ipc/orbit чисты); Forge mods.toml
+  читает modId только из [[mods]], зависимости [[dependencies.*]] не банят мод; словарное имя
+  клиента (damage) не вторичный токен чужого имени (projectile_damage-forge); >=90% неразобранных
+  классов большого архива - совместимость/защита лоадера, а не "Битые .class" 7/10; скрипты
+  data/*.bat установщиков Forge/Fabric - мягкий признак. Регресс: tests/ (63 фикстуры, 250 проверок).
   v4.3: возвращён/усилен детект читов (autoaim, autototem, freecam, meteorclient, baritone,
   item-scroller, client-sort, mouse-tweaks, cleancut, Delta/Valhalla/Walhalla и новые модули);
   ложные срабатывания устранены по первопричинам: не-MC внешние ZIP (ПО, игры, исходники, JDK,
@@ -342,7 +355,11 @@ namespace EclipseCheck
             if (string.IsNullOrEmpty(path)) return false;
             string l = path.ToLowerInvariant();
             if (l.Contains("\\mods\\")) return false;
+            // Версионные домашние каталоги Java: jre1.8.0_281, jre-win-64, jdk-21, jvms\...
+            // (точное "\\jre\\" такие не ловило, и rt.jar получал ложный "com.sun squat").
+            bool javaHomeSeg = System.Text.RegularExpressions.Regex.IsMatch(l, "\\\\(?:jre|jdk|jvm|jvms)[^\\\\]*\\\\");
             return l.Contains("\\libraries\\") || l.Contains("\\runtime\\") || l.Contains("\\jre\\") || l.Contains("\\jdk\\")
+                || javaHomeSeg
                 || l.Contains("\\jmods\\") || l.Contains("\\meta\\libraries\\") || l.Contains("\\versions\\")
                 || l.Contains("\\program files\\") || l.Contains("\\program files (x86)\\");
         }
@@ -496,6 +513,8 @@ namespace EclipseCheck
         public int NonAsciiClasses; public int NumericClasses; public int FullwidthClasses; public int JpClasses;
         public int FwStrings; public int MalformedClasses; public bool NestedExceeded; public bool HasPremainAgent;
         public int NestedPluginJars; public bool IsPluginBundle;
+        public bool IsInstaller;
+        public HashSet<string> OwnPackagePrefixes = new HashSet<string>(StringComparer.Ordinal);
     }
 
     public static class Scanner
@@ -728,7 +747,16 @@ namespace EclipseCheck
             bool codeBearing = !foreignSoftZip && !r.IsResourcePack;
 
             if (dupes.Count > 0) { r.IntegrityFlags.Add("Дубликаты путей внутри ZIP (" + dupes.Count + ")"); if (codeBearing) r.HasHighRiskBehavior = true; }
-            if (r.MalformedClasses > 0) { r.IntegrityFlags.Add("Битые .class файлы (" + r.MalformedClasses + " шт.)"); if (codeBearing) r.HasHighRiskBehavior = true; }
+            if (r.MalformedClasses > 0)
+            {
+                // Почти все классы "битые" в большом архиве - это не выборочная порча/скрытие,
+                // а несовместимость парсера или защищённый лоадер (Cristalix и подобные): 7/10 не ставим.
+                bool parserIncompatible = r.TotalClasses >= 50 && r.MalformedClasses * 10 >= r.TotalClasses * 9;
+                if (parserIncompatible)
+                    r.SoftBehaviorHits.Add("Классы не разобраны парсером (защита/версия байткода): " + r.MalformedClasses + " из " + r.TotalClasses);
+                else
+                { r.IntegrityFlags.Add("Битые .class файлы (" + r.MalformedClasses + " шт.)"); if (codeBearing) r.HasHighRiskBehavior = true; }
+            }
             if (r.NestedExceeded) r.IntegrityFlags.Add("Превышен лимит вложенных архивов / размера");
             // .dll/.so/.dylib - нормальные нативные библиотеки (voicechat, JNA, quickjs и т.п.):
             // "встроенным исполняемым файлом" считаем только exe/скрипты. gradlew.bat в gradle-проекте - норма.
@@ -742,6 +770,10 @@ namespace EclipseCheck
                 string leafN = xl; int slash2 = xl.LastIndexOf('/');
                 if (slash2 >= 0) leafN = xl.Substring(slash2 + 1);
                 if (preBuildFile && (leafN == "gradlew.bat" || leafN == "gradle")) continue;
+                bool scriptExe = xl.EndsWith(".bat") || xl.EndsWith(".cmd") || xl.EndsWith(".ps1") || xl.EndsWith(".vbs") || xl.EndsWith(".sh");
+                // Официальные установщики Forge/Fabric штатно содержат скрипты обработчиков (data/run.bat):
+                // это не дроппер; настоящий PE/exe внутри JAR остаётся жёстким признаком.
+                if (scriptExe && r.IsInstaller) { zipExeCnt++; continue; }
                 if (r.IsOuterZip && !xl.Contains(".jar!/")) { zipExeCnt++; continue; }
                 hardExe.Add(xp);
             }
@@ -760,7 +792,25 @@ namespace EclipseCheck
             for (int i = 0; i < topNestedArchives.Count; i++)
             {
                 string na = topNestedArchives[i]; int cc; nestedClassCount.TryGetValue(na, out cc);
-                if (!r.IsOuterZip && cc > 0 && !declaredNested.ContainsKey(na) && !IsStandardNestedPath(na) && !pureLibStruct)
+                bool undeclaredClassJar = !r.IsOuterZip && cc > 0 && !declaredNested.ContainsKey(na)
+                    && !IsStandardNestedPath(na) && !pureLibStruct;
+                // Это не дроппер, а штатный встроенный компонент, если:
+                //  - JAR лежит в собственном пакете крупного мода (ReplayMod/lwjgl),
+                //  - это ресурсный архив внутри assets/data (а не кодовый payload),
+                //  - внешний архив сам по себе крупная программа (>=60 своих классов):
+                //    OptiFine/LaunchWrapper, Connector/fabric-mixin, lombok, Forge-installer shim.
+                // Мини-дроппер (1-22 своих класса + корневой payload.jar) под этот порог не попадает.
+                bool inResourceTree = na.StartsWith("assets/", StringComparison.Ordinal) || na.StartsWith("data/", StringComparison.Ordinal);
+                bool substantialOuter = r.OuterClasses >= 60;
+                bool inPackageBundle = IsInPackageBundledLibrary(na, r);
+                if (undeclaredClassJar && (inPackageBundle || inResourceTree || substantialOuter))
+                {
+                    string why = inResourceTree ? "ресурсный архив assets/data"
+                        : inPackageBundle ? "библиотека внутри собственного пакета"
+                        : "встроенный компонент крупного мода/библиотеки";
+                    r.SoftBehaviorHits.Add("Встроенный компонент без JiJ-объявления (" + why + "): " + na);
+                }
+                else if (undeclaredClassJar)
                 { r.BehaviorHits.Add("Незадекларированный вложенный архив с классами: " + na); r.HasHighRiskBehavior = true; }
             }
             if (!r.IsOuterZip && topNestedArchives.Count == 1 && r.OuterClasses < 3
@@ -1076,7 +1126,23 @@ namespace EclipseCheck
                 {
                     r.TotalClasses++;
                     if (IsMcClassPath(low)) r.HasMcContent = true;
-                    if (depth == 0) r.OuterClasses++;
+                    if (depth == 0 && (low.StartsWith("net/minecraftforge/installer/", StringComparison.Ordinal)
+                        || low.StartsWith("net/fabricmc/installer/", StringComparison.Ordinal)
+                        || low.StartsWith("org/quiltmc/installer/", StringComparison.Ordinal)))
+                        r.IsInstaller = true;
+                    if (depth == 0)
+                    {
+                        r.OuterClasses++;
+                        string ownPath = full.Replace('\\', '/');
+                        int ownSlash = ownPath.LastIndexOf('/');
+                        if (ownSlash > 0)
+                        {
+                            string ownDir = ownPath.Substring(0, ownSlash);
+                            string[] ownSeg = ownDir.Split('/');
+                            if (ownSeg.Length >= 2) r.OwnPackagePrefixes.Add(ownSeg[0] + "/" + ownSeg[1]);
+                            else if (ownSeg.Length == 1 && ownSeg[0].Length > 0) r.OwnPackagePrefixes.Add(ownSeg[0]);
+                        }
+                    }
                     else
                     {
                         int bang = ep.IndexOf("!/", StringComparison.Ordinal);
@@ -1188,8 +1254,23 @@ namespace EclipseCheck
             }
             else if (low == "meta-inf/mods.toml" || low == "meta-inf/neoforge.mods.toml")
             {
-                foreach (Match m in Regex.Matches(txt, @"\bmodId\s*=\s*[""']([^""']+)[""']"))
-                { string v = m.Groups[1].Value; if (!string.IsNullOrEmpty(v) && !r.ModIds.Contains(v)) r.ModIds.Add(v); }
+                // Собственный modId мода лежит ТОЛЬКО в блоке [[mods]]; modId внутри
+                // [[dependencies.*]] - это зависимости (journeymap и т.п.), а не сам мод.
+                string curTable = "";
+                string[] tomlLines = txt.Replace("\r\n", "\n").Split('\n');
+                Regex hdrRx = new Regex(@"^\s*\[\[?\s*([A-Za-z0-9_.\-]+)");
+                Regex idRx = new Regex(@"\bmodId\s*=\s*[""']([^""']+)[""']");
+                foreach (string tl in tomlLines)
+                {
+                    Match hm = hdrRx.Match(tl);
+                    if (hm.Success) { curTable = hm.Groups[1].Value.Trim().ToLowerInvariant(); continue; }
+                    if (curTable == "mods")
+                    {
+                        Match im = idRx.Match(tl);
+                        if (im.Success)
+                        { string v = im.Groups[1].Value; if (!string.IsNullOrEmpty(v) && !r.ModIds.Contains(v)) r.ModIds.Add(v); }
+                    }
+                }
             }
         }
 
@@ -1255,6 +1336,46 @@ namespace EclipseCheck
                 || l.StartsWith("meta-inf/libraries/") || l.StartsWith("meta-inf/versions/")
                 || l.StartsWith("boot-inf/lib/") || l.StartsWith("web-inf/lib/")
                 || l.EndsWith(".isolated-jar") || l.StartsWith("dependencies/") || l.Contains("/dependencies/");
+        }
+
+        // Легитимная "библиотека внутри пакета": крупный мод/плагин кладёт совместимостный
+        // JAR-ресурс в собственное дерево пакетов (ReplayMod: com/replaymod/render/utils/lwjgl.jar,
+        // грузится штатным Lwjgl3Loader). Это не дроппер: JAR лежит не в корне, папка выглядит как
+        // Java-пакет и совпадает с собственными пакетами внешнего мода. Содержимое вложенного JAR
+        // всё равно полностью сканируется (ScanArchive), поэтому чит-сигнатуры внутри не теряются.
+        private static bool IsInPackageBundledLibrary(string na, JarScanResult r)
+        {
+            if (r == null || r.OwnPackagePrefixes == null || r.OwnPackagePrefixes.Count == 0) return false;
+            if (!r.HasModManifest && !r.HasPluginManifest) return false;
+            if (r.OuterClasses < 20) return false;
+            string p = (na == null ? "" : na).Replace('\\', '/');
+            int slash = p.LastIndexOf('/');
+            if (slash <= 0) return false; // корень архива = типичный payload.jar дроппера
+            string dir = p.Substring(0, slash).ToLowerInvariant();
+            string[] seg = dir.Split('/');
+            if (seg.Length < 2) return false; // нужен пакет вида домен/имя/...
+            HashSet<string> generic = new HashSet<string>(StringComparer.Ordinal) {
+                "lib", "libs", "library", "libraries", "jar", "jars", "natives", "native",
+                "bin", "binaries", "resources", "resource", "assets", "data", "files",
+                "tmp", "temp", "build", "dist", "out", "classes", "meta-inf", "web-inf",
+                "boot-inf", "dependencies", "dependency", "runtime", "jre", "jdk"
+            };
+            for (int i = 0; i < seg.Length; i++)
+            {
+                string s = seg[i];
+                if (s.Length == 0 || generic.Contains(s)) return false;
+                for (int j = 0; j < s.Length; j++)
+                {
+                    char c = s[j];
+                    bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+                    if (!ok) return false;
+                }
+            }
+            foreach (string pref in r.OwnPackagePrefixes)
+            {
+                if (dir == pref || dir.StartsWith(pref + "/", StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
         }
 
         // Эти сигнатуры - идиомы Windows-скриптов/PowerShell. В .class они чаще всего
@@ -1658,7 +1779,17 @@ $BaseClients32 = @(
 # "expensive"/"jigsaw" и т.п. встречаются в en_us.json, константах ваниллы и JDK как обычные слова.
 # Детект по имени файла (leaf/token) для них продолжает работать через Exact-кэш правил.
 $InsideJarSkip = @('impact','damage','energy','essence','cortex','avalon','excellent','dreamcore','lambda','leet','ares','rockstar','celestial','astera','amoral','atmosphere','wild','venus','nix','ghostclient',
-    'expensive','jigsaw','newcode','deadcode','doomsday','haruka','mendix','valhalla','walhalla')
+    'expensive','jigsaw','newcode','deadcode','doomsday','haruka','mendix','valhalla','walhalla',
+    'minced','voidstrike')
+# Слова-обёртки в имени файла, которые не считаются отдельным продуктом при проверке
+# словарных имён клиентов (damage-client, damage v2 и т.п. - это всё тот же клиент).
+$GenericFileNameWords = @(
+    'client','clients','hack','hacks','hacked','cheat','cheats','cheater','mod','mods','forge','fabric',
+    'quilt','neoforge','minecraft','mc','launcher','release','beta','alpha','preview','snapshot','build',
+    'version','installer','update','updated','new','old','free','open','source','official','the','for',
+    'and','plus','ultra','pro','lite','hd','uhd','fix','fixed','latest','final','real','original','setup',
+    'port','ported','unofficial','remake','rework','edition','edit','edited','cracked','full','loader'
+)
 $BaseModsStorageBan33 = @(
     'esp','freecam','autototem','baritone','fabritone','cheststealer','autoattack','autoaim','spawner-locator','spawnerlocator','chestesp',
     'chestlocator','bvbnojumpkd','bvautoattack','bvantishield','grassbypass','grass-bypass','autocart','replantingcrops','replant','armorhotswap',
@@ -1691,7 +1822,7 @@ $BaseCriticalSigs = @(
     'MaceSwap','SpearSwap','AutoSwap','StunSlam','SelfDestruct','PingSpoof','FakeLag','WalksyOptimizer','WalksyCrystalOptimizerMod',
     'ChestStealer','Freecam','AntiKnockback','HitboxExpand','ExtendReach','BaseFinder','StashFinder','TokenLogger','TokenGrabber',
     'SessionStealer','ReverseShell','C2Server','dev.krypton','dev/krypton','skid.krypton','skid/krypton','dev.gambleclient','dev.virel',
-    'meteordevelopment','net/ccbluex','com/alan/clients','wtf/moonlight','me/zeroeightsix/kami','doomsdayclient','prestigeclient.vip',
+    'meteordevelopment/meteorclient','net/ccbluex','com/alan/clients','wtf/moonlight','me/zeroeightsix/kami','doomsdayclient','prestigeclient.vip',
     'vape.gg','dqrkis.xyz','api.novaclient.lol','org/chainlibs/module/impl/modules','phantom-refmap.json','LicenseCheckMixin','AutoCart',
     'BVCrystalHelper','BVMace','BVNoMiss','BVSpear','SpearCore','ShinyVisuals','AntiInvis','ZeroVisuals','RivalVisual','ChestESP',
     'PlayerESP','ItemESP','BlockESP','StorageESP','JDWP.VirtualMachine.AllModules',
@@ -1912,7 +2043,18 @@ function Get-AstrumRuleHit {
     $leafFlat = $leaf -replace '[^a-z0-9]',''
     $tokens = [System.Collections.Generic.List[string]]::new()
     if ($leafFlat) { $tokens.Add($leafFlat) }
-    foreach ($w in ($leaf -split '[^a-z0-9]+')) { if ($w) { $tokens.Add($w) } }
+    foreach ($w in ($leaf -split '[^a-z0-9]+')) {
+        if (-not $w) { continue }
+        # Словарное имя клиента (damage/impact/ares/...): не баним по вторичному токену
+        # внутри чужого описательного имени вроде projectile_damage-forge-1.20.1.
+        # Целое имя leafFlat и точные идентификаторы (modId / вложенные JAR) защите не подлежат.
+        if ($script:InsideJarSkip -contains $w) {
+            $otherWords = @([regex]::Matches($leaf, '[a-z]{3,}') | ForEach-Object { $_.Value } |
+                Where-Object { $_ -ne $w -and $script:GenericFileNameWords -notcontains $_ } | Select-Object -Unique)
+            if ($otherWords.Count -gt 0) { continue }
+        }
+        $tokens.Add($w)
+    }
     foreach ($v in @($Slug, $ModName) + @($ModIds)) { if ($v) { $vf = $v.ToLowerInvariant() -replace '[^a-z0-9]',''; if ($vf) { $tokens.Add($vf) } } }
     foreach ($nn in @($NestedNames)) {
         if ($nn) {
@@ -1994,6 +2136,10 @@ function Get-CheatScore {
         $isPureLib = ($ScanRes.IsLibPath -or $isCleanStructure) -and -not $ScanRes.HasModManifest -and -not $ScanRes.HasPluginManifest
         $foreignSoftZip = [bool]($ScanRes.IsOuterZip -and -not $ScanRes.HasMcContent)
         $isCodeBearing = -not $foreignSoftZip -and -not $ScanRes.IsResourcePack
+        # Крупная обычная Java-библиотека без MC-контента и манифестов (lombok, javassist-подобные):
+        # Attach/агент там штатный инструмент, а не чит-инжектор; Attach не поднимает балл до 5.
+        $isGenericJavaLib = (-not $ScanRes.HasMcContent) -and (-not $ScanRes.HasModManifest) `
+            -and (-not $ScanRes.HasPluginManifest) -and $ScanRes.OuterClasses -ge 40
         $critCount = $ScanRes.CriticalHits.Count
         if ($critCount -ge 2) {
             $score = [Math]::Max($score, 10)
@@ -2029,7 +2175,7 @@ function Get-CheatScore {
         }
         # Attach API хранится в мягких признаках (сам по себе - легитимный инструмент),
         # но в связке с обфускацией/CRITICAL-находками оценивается отдельно.
-        if ($isCodeBearing -and -not $isPureLib) {
+        if ($isCodeBearing -and -not $isPureLib -and -not $isGenericJavaLib) {
             foreach ($sh in $ScanRes.SoftBehaviorHits) {
                 if ($sh -match 'Attach API|com/sun/tools/attach') {
                     $attachHard = (-not $ScanRes.IsPluginBundle) -and ($ScanRes.ObfHits.Count -ge 1 -or $ScanRes.CriticalHits.Count -gt 0)
