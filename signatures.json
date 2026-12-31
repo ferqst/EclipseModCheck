@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
-  "updated": "2026-12-30",
-  "ruleset": "AstrumMC / ECLIPSE (1.21.11 - 26.4+)",
+  "updated": "2026-12-31",
+  "ruleset": "AstrumMC / ECLIPSE (1.20 - 1.21.11+ / 26.1 - 26.4+)",
   "banned_clients_3_2": [
     "akrien", "ambientclient", "amoral", "ares", "aristois", "astera", "astralisbeta",
     "avalon", "bleachhack", "catlavan", "gatlavan", "skidgatlavan", "catlean",
@@ -21,7 +21,8 @@
     "sigmaclient", "troxill", "trollhack", "venus", "venusfree", "venusware",
     "verist", "vredux", "waileent", "wexside", "wild", "wildclient", "wildfabric",
     "wissend", "wurst", "xentrix", "zamorozka", "zenithdlc", "zenithopus",
-    "zenithrecode", "zovchik", "systemdlc", "valhalladlc", "swiftdlc", "evaware",
+    "zenithrecode", "zovchik", "systemdlc", "valhalladlc", "valhalla", "walhalla",
+    "deltaclient", "swiftdlc", "evaware",
     "monoton", "everlastclient", "wenose", "winlend", "sadnesclient", "lusteria",
     "lusteriadlc", "nexoradlc", "voltaris", "voltarisclient", "winstonclient",
     "blooddlc", "liminar", "maindlc", "pouchclient", "royaledlc", "taksaclient",
@@ -71,12 +72,13 @@
     "x-ray", "perspective-mod", "perspectivemod", "perspektivemod", "antiinvis",
     "ui-utils", "uiutils", "zerovisuals", "orthocamera", "rivalvisual", "automace",
     "autoshieldbreaker", "autoanchor", "doubleanchor", "cartrefill", "autotool",
-    "autostunslam", "playeresp", "mobesp", "itemesp", "storageesp", "blockesp"
+    "autostunslam", "playeresp", "mobesp", "itemesp", "storageesp", "blockesp",
+    "itemscroller", "item-scroller"
   ],
   "banned_mods_use_only_3_3": [
     "invmove", "inv-move", "betterpvp", "better-pvp", "xaerobetterpvp",
     "xaeros-better-pvp", "xaerosbetterpvp", "autofish", "auto-fish",
-    "itemscroller", "item-scroller", "mousetweaks", "mouse-tweaks",
+    "mousetweaks", "mouse-tweaks",
     "inventoryprofilesnext", "inventory-profiles-next", "inventoryprofilenext",
     "inventory-profile-next", "clientsort", "client-sort", "inventoryessentials",
     "inventory-essentials", "jsmacros", "autoharvest", "seedcrackerx",
@@ -114,12 +116,22 @@
     "org/chainlibs/module/impl/modules", "phantom-refmap.json", "LicenseCheckMixin",
     "AutoCart", "BVCrystalHelper", "BVMace", "BVNoMiss", "BVSpear", "SpearCore",
     "ShinyVisuals", "AntiInvis", "ZeroVisuals", "RivalVisual", "ChestESP",
-    "PlayerESP", "ItemESP", "BlockESP", "StorageESP", "JDWP.VirtualMachine.AllModules"
+    "PlayerESP", "ItemESP", "BlockESP", "StorageESP", "JDWP.VirtualMachine.AllModules",
+    "AnchorTweaks", "LegitTotem", "AutoPot", "AutoArmor", "AutoEat", "AutoFirework",
+    "AutoMine", "FastPlace", "FastXP", "JumpReset", "Wtap", "SprintReset", "AxeSpam",
+    "WebMacro", "NoJumpDelay", "PackSpoof", "FakeInv", "AntiMissClick", "ElytraSwap",
+    "AutoTPA", "Criticals", "autoCrystalPlaceClock", "dontPlaceCrystal",
+    "dontBreakCrystal", "canPlaceCrystalServer", "healPotSlot", "speedPotSlot",
+    "strengthPotSlot", "preventSwordBlockBreaking", "preventSwordBlockAttack",
+    "EndCrystalItemMixin", "swapBackToOriginalSlot", "attackRegisteredThisClick",
+    "findKnockbackSword", "onSwapLastAttackedTicksReset", "predictCrystals",
+    "CrystalTwiceClock", "isAutoCharge", "findTotemSlot", "slotExplode",
+    "switchToBestWeapon", "switchToBestTool", "inventoryToMenuSlot"
   ],
   "behavior_sigs": [
     "discord.com/api/webhooks", "discordapp.com/api/webhooks",
     "api.telegram.org/bot", "hooks.slack.com/services", "invoke-webrequest",
-    "downloadstring", "downloadfile", "-encodedcommand", "wscript.shell",
+    "downloadstring", "-encodedcommand", "wscript.shell",
     "certutil", "bitsadmin", "URLClassLoader", "sun/misc/Unsafe",
     "com/sun/tools/attach", "GlobalScreen", "jnativehook", "imgui.gl3",
     "imgui.glfw", "imgui.binding"
