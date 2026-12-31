@@ -88,10 +88,7 @@
     "adaptivevisuals", "plintusvisuals", "distanthorizons", "distant-horizons",
     "chunkanimator", "chunksfadein", "chunks-fade-in", "anomatweaks",
     "anoma-tweaks", "journeymap", "xaeros-minimap", "xaerominimap",
-    "xaeros-world-map", "xaeroworldmap", "voxelmap", "labymod3"
-  ],
-  "mobile_emulators": [
-    "pojavlauncher", "fcl"
+    "xaeros-world-map", "xaeroworldmap", "voxelmap", "minimap", "labymod3"
   ],
   "allowed_exceptions": [
     "bobby", "labymod4", "labymod-4", "lunarclient", "autoclicker", "auto-clicker",
@@ -149,5 +146,8 @@
     "EntityHitResult", "startAttack", "isDestroying",
     "setBlockBreakingCooldown", "blockBreakingCooldown", "setItemUseCooldown",
     "invokeDoAttack", "invokeDoItemUse"
+  ],
+  "case_sensitive_sigs": [
+    "NoJumpDelay"
   ]
 }
